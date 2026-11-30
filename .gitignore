@@ -1,6 +1,9 @@
 node_modules/
 dist/
 .venv/
+.asset-venv/
+tf2_assets_for_gorge/
+tf2_assets_for_gorge.zip
 __pycache__/
 *.pyc
 .DS_Store
