@@ -3,7 +3,7 @@ import { Capsule } from 'three/addons/math/Capsule.js';
 import { MeshBVH } from 'three-mesh-bvh';
 import './style.css';
 
-const MAP_URL = '/maps/cp_gorge_reborn_rc3c';
+const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
