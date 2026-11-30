@@ -1,0 +1,19 @@
+{
+  "name": "gorge-reborn-bsp-web-game",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "export:map": ".venv/bin/python tools/export_bsp.py cp_gorge_reborn_rc3c.bsp --output public/maps"
+  },
+  "dependencies": {
+    "three": "0.187.0",
+    "three-mesh-bvh": "0.10.0"
+  },
+  "devDependencies": {
+    "vite": "8.4.0"
+  }
+}
