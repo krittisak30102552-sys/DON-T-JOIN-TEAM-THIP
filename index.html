@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="th">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#10181b" />
+    <meta
+      name="description"
+      content="เว็บเกม 3D สำหรับสำรวจแมพ Source BSP cp_gorge_reborn_rc3c"
+    />
+    <title>Gorge Reborn — BSP Field Test</title>
+  </head>
+  <body>
+    <canvas id="game" aria-label="Gorge Reborn 3D game"></canvas>
+
+    <div id="loading" class="loading-screen">
+      <div class="loading-mark" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </div>
+      <p class="eyebrow">SOURCE BSP / FIELD TEST</p>
+      <h1>GORGE<br /><em>REBORN</em></h1>
+      <div class="loading-track"><i id="loading-bar"></i></div>
+      <div class="loading-copy">
+        <span id="loading-label">กำลังอ่าน BSP...</span>
+        <strong id="loading-percent">0%</strong>
+      </div>
+    </div>
+
+    <main id="menu" class="menu hidden">
+      <section class="hero-card">
+        <div class="map-index">MAP // 01</div>
+        <p class="eyebrow">BSP VERSION 20 · WEB BUILD</p>
+        <h1>GORGE<br /><em>REBORN</em></h1>
+        <p class="lede">
+          แมพ Source ของจริง แปลงเป็นสนามทดลองบนเว็บแล้ว<br />
+          เข้าไปเดินเล่นก่อน เดี๋ยวระบบเกมค่อยใส่เพิ่มทีหลัง
+        </p>
+        <button id="enter-button" type="button">
+          <span>เข้าแมพ</span>
+          <kbd>CLICK</kbd>
+        </button>
+        <p id="menu-status" class="menu-status">พร้อมเล่น</p>
+      </section>
+
+      <aside class="control-card">
+        <p class="eyebrow">CONTROLS</p>
+        <div><kbd>W A S D</kbd><span>เดิน</span></div>
+        <div><kbd>MOUSE</kbd><span>มอง</span></div>
+        <div><kbd>SPACE</kbd><span>กระโดด</span></div>
+        <div><kbd>SHIFT</kbd><span>วิ่ง</span></div>
+        <div><kbd>R</kbd><span>เกิดใหม่</span></div>
+        <small>กด ESC เพื่อพักเกม</small>
+      </aside>
+    </main>
+
+    <div id="hud" class="hud hidden" aria-hidden="true">
+      <header>
+        <div class="brand-chip"><i></i> GORGE // RC3C</div>
+        <div class="status-chip"><i></i> BSP LIVE</div>
+      </header>
+      <div class="crosshair"><i></i><i></i></div>
+      <footer>
+        <div class="position-panel">
+          <span>POSITION</span>
+          <strong id="coordinates">000 / 000 / 000</strong>
+        </div>
+        <div class="movement-panel">
+          <span id="ground-state">AIR</span>
+          <strong id="speed">0.0 m/s</strong>
+        </div>
+        <div class="fps-panel"><span id="fps">60</span> FPS</div>
+      </footer>
+    </div>
+
+    <div id="toast" class="toast">คลิกบนจอเพื่อเล่นต่อ</div>
+    <div class="vignette" aria-hidden="true"></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

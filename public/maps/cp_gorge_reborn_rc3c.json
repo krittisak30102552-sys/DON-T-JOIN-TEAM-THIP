@@ -1,0 +1,111 @@
+{
+  "format": "bsp-web-triangles",
+  "version": 1,
+  "name": "cp_gorge_reborn_rc3c",
+  "source": "cp_gorge_reborn_rc3c.bsp",
+  "bspVersion": 20,
+  "mapRevision": 19,
+  "scale": 0.0254,
+  "vertexCount": 110886,
+  "visibleVertexCount": 108570,
+  "collisionOnlyVertexCount": 2316,
+  "attributes": {
+    "position": {
+      "offset": 0,
+      "count": 110886,
+      "type": "float32",
+      "size": 3
+    },
+    "uv": {
+      "offset": 1330632,
+      "count": 110886,
+      "type": "float32",
+      "size": 2
+    },
+    "color": {
+      "offset": 2217720,
+      "count": 110886,
+      "type": "uint8",
+      "size": 3,
+      "normalized": true
+    }
+  },
+  "groups": [
+    {
+      "start": 0,
+      "count": 33045,
+      "material": "concrete"
+    },
+    {
+      "start": 33045,
+      "count": 39660,
+      "material": "metal"
+    },
+    {
+      "start": 72705,
+      "count": 9633,
+      "material": "earth"
+    },
+    {
+      "start": 82338,
+      "count": 22494,
+      "material": "grass"
+    },
+    {
+      "start": 104832,
+      "count": 222,
+      "material": "brick"
+    },
+    {
+      "start": 105054,
+      "count": 1410,
+      "material": "tile"
+    },
+    {
+      "start": 106464,
+      "count": 204,
+      "material": "default"
+    },
+    {
+      "start": 106668,
+      "count": 276,
+      "material": "light"
+    },
+    {
+      "start": 106944,
+      "count": 1332,
+      "material": "glass"
+    },
+    {
+      "start": 108276,
+      "count": 294,
+      "material": "water"
+    }
+  ],
+  "spawn": {
+    "position": [
+      -173.6344,
+      4.3688,
+      -5.08
+    ],
+    "yaw": -0.2617993877991494
+  },
+  "bounds": {
+    "min": [
+      -312.11519999999996,
+      -20.726399999999998,
+      -235.712
+    ],
+    "max": [
+      100.58399999999999,
+      42.2656,
+      4.064
+    ]
+  },
+  "stats": {
+    "faces": 9221,
+    "triangles": 36962,
+    "visibleTriangles": 36190,
+    "entities": 621
+  }
+}
