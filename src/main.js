@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-source-uv-orientation';
+const DATA_VERSION = '2026-12-01-source-atlas-final';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -242,12 +242,13 @@ async function loadSourceTexture(filename) {
       textureLoader.loadAsync(`${TF2_URL}/${filename}`).then((texture) => {
         texture.wrapS = THREE.RepeatWrapping;
         texture.wrapT = THREE.RepeatWrapping;
-        // Source UV v=0 addresses the top of the decoded VTF. WebGL samples v=0
-        // from the bottom, so Three.js must flip image rows during upload. Disabling
-        // this mapped atlas end caps onto prop side walls, creating fake black holes.
-        texture.flipY = true;
+        // The converted WebP rows and Source model UVs both use a top-left origin.
+        // Three.js defaults to a vertical upload flip; disabling it keeps atlas end
+        // caps on the cap geometry instead of stamping their circles onto side walls.
+        texture.flipY = false;
         texture.colorSpace = THREE.SRGBColorSpace;
         texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        texture.needsUpdate = true;
         return texture;
       }),
     );
