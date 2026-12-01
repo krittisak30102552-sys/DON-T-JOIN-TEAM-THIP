@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - arena/7149658a-don-t-join-team-thip
   workflow_dispatch:
 
 permissions:
