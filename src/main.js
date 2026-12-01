@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-clean-barrel-textures';
+const DATA_VERSION = '2026-12-01-automatic-doors';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -18,6 +18,8 @@ const PLAYER = {
   gravity: 23,
 };
 const PROP_COLLISION_CELL_SIZE = 8;
+const DOOR_OPEN_DISTANCE = 3.8;
+const DOOR_CLOSE_DISTANCE = 5;
 
 const canvas = document.querySelector('#game');
 const loadingScreen = document.querySelector('#loading');
@@ -65,6 +67,7 @@ let mapMesh;
 let collisionGeometry;
 const propCollisionCells = new Map();
 let propCollisionRecordCount = 0;
+const doorStates = [];
 let propRoot;
 let skyboxRoot;
 let ready = false;
@@ -102,6 +105,7 @@ const localCapsulePoint = new THREE.Vector3();
 const localCollisionDirection = new THREE.Vector3();
 const localCapsuleMidpoint = new THREE.Vector3();
 const correctedWorldPoint = new THREE.Vector3();
+const doorPlayerPosition = new THREE.Vector3();
 const propCandidates = new Set();
 const textureLoader = new THREE.TextureLoader();
 const textureCache = new Map();
@@ -536,6 +540,42 @@ function addPropCollisionRecord(collision, matrix) {
   propCollisionRecordCount += 1;
 }
 
+function propGroupKey(model, skin) {
+  return `${model}\u0000${skin}`;
+}
+
+function prepareDoorStates(mapData) {
+  doorStates.length = 0;
+  const statesByGroup = new Map();
+  const groups = new Map(
+    (mapData.props?.groups || []).map((group) => [propGroupKey(group.model, group.skin), group]),
+  );
+  for (const door of mapData.props?.doors || []) {
+    const key = propGroupKey(door.model, door.skin);
+    const group = groups.get(key);
+    if (!group || door.instance < 0 || door.instance * 16 + 15 >= group.matrices.length) continue;
+    const closedMatrix = new THREE.Matrix4().fromArray(group.matrices, door.instance * 16);
+    const offset = new THREE.Vector3().fromArray(door.offset);
+    const state = {
+      key,
+      instance: door.instance,
+      closedMatrix,
+      matrix: closedMatrix.clone(),
+      center: new THREE.Vector3().setFromMatrixPosition(closedMatrix),
+      offset,
+      distance: Math.max(0.01, offset.length()),
+      speed: Math.max(0.1, Number(door.speed) || 3),
+      progress: 0,
+      open: false,
+      meshes: [],
+    };
+    if (!statesByGroup.has(key)) statesByGroup.set(key, new Map());
+    statesByGroup.get(key).set(door.instance, state);
+    doorStates.push(state);
+  }
+  return statesByGroup;
+}
+
 async function buildProps(buffer, propsData, mapData) {
   const { attributes, vertexCount, indexCount } = propsData;
   const positions = new Float32Array(buffer, attributes.position.offset, vertexCount * 3);
@@ -546,6 +586,7 @@ async function buildProps(buffer, propsData, mapData) {
     ...(mapData.props?.groups || []).map((group) => ({ ...group, skybox: false })),
     ...(mapData.skybox?.groups || []).map((group) => ({ ...group, skybox: true })),
   ];
+  const movingDoorsByGroup = prepareDoorStates(mapData);
 
   const requestedMaterials = new Map();
   for (const group of propGroups) {
@@ -595,7 +636,11 @@ async function buildProps(buffer, propsData, mapData) {
       );
     }
     const collision = modelCollisions.get(group.model);
+    const movingDoors = group.skybox
+      ? null
+      : movingDoorsByGroup.get(propGroupKey(group.model, group.skin));
     for (let offset = 0; offset < group.matrices.length; offset += 16) {
+      if (movingDoors?.has(offset / 16)) continue;
       matrix.fromArray(group.matrices, offset);
       addPropCollisionRecord(collision, matrix);
     }
@@ -646,6 +691,14 @@ async function buildProps(buffer, propsData, mapData) {
         if (group.skybox) matrix.premultiply(skyboxTransform);
         instances.setMatrixAt(index, matrix);
       }
+      const movingDoors = group.skybox
+        ? null
+        : movingDoorsByGroup.get(propGroupKey(group.model, group.skin));
+      if (movingDoors?.size) {
+        instances.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        instances.frustumCulled = false;
+        for (const state of movingDoors.values()) state.meshes.push(instances);
+      }
       instances.instanceMatrix.needsUpdate = true;
       instances.computeBoundingSphere();
       (group.skybox ? skyboxRoot : propRoot).add(instances);
@@ -655,6 +708,40 @@ async function buildProps(buffer, propsData, mapData) {
   scene.add(propRoot);
   skyScene.add(skyboxRoot);
   return drawGroups;
+}
+
+function updateDoors(delta) {
+  doorPlayerPosition.addVectors(playerCapsule.start, playerCapsule.end).multiplyScalar(0.5);
+  for (const door of doorStates) {
+    const horizontalDistance = Math.hypot(
+      doorPlayerPosition.x - door.center.x,
+      doorPlayerPosition.z - door.center.z,
+    );
+    const verticalDistance = Math.abs(doorPlayerPosition.y - door.center.y);
+    if (door.open) {
+      if (horizontalDistance > DOOR_CLOSE_DISTANCE || verticalDistance > 4.5) door.open = false;
+    } else if (horizontalDistance < DOOR_OPEN_DISTANCE && verticalDistance < 3.6) {
+      door.open = true;
+    }
+
+    const target = door.open ? 1 : 0;
+    const previous = door.progress;
+    const step = (door.speed / door.distance) * delta;
+    door.progress = target > door.progress
+      ? Math.min(target, door.progress + step)
+      : Math.max(target, door.progress - step);
+    if (Math.abs(door.progress - previous) < 1e-7) continue;
+
+    const eased = door.progress * door.progress * (3 - 2 * door.progress);
+    door.matrix.copy(door.closedMatrix);
+    door.matrix.elements[12] += door.offset.x * eased;
+    door.matrix.elements[13] += door.offset.y * eased;
+    door.matrix.elements[14] += door.offset.z * eased;
+    for (const instances of door.meshes) {
+      instances.setMatrixAt(door.instance, door.matrix);
+      instances.instanceMatrix.needsUpdate = true;
+    }
+  }
 }
 
 function setPlayerFromFeet(feet) {
@@ -872,7 +959,10 @@ function animate(now) {
   lastTime = now;
 
   if (ready && pointerLocked) updatePlayer(delta);
-  if (ready) updateHud(now);
+  if (ready) {
+    updateDoors(delta);
+    updateHud(now);
+  }
   for (const texture of waterTextures) {
     texture.offset.set(now * 0.000025, Math.sin(now * 0.00045) * 0.025);
   }
