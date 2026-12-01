@@ -246,6 +246,27 @@ function hashName(value) {
   return crypto.createHash('sha1').update(value).digest('hex').slice(0, 16);
 }
 
+function restoreCapturePointReflection(image, neutral) {
+  // Team capture-point skins are mostly black because Source expects their env_cubemap
+  // to reveal the metal underneath. The web renderer has no cubemap atlas, so retain
+  // the red/blue glow and alpha self-illumination mask while restoring the neutral
+  // metal albedo as a conservative reflection fallback.
+  if (image.width !== neutral.width || image.height !== neutral.height) return image;
+  const rgba = Buffer.from(image.rgba);
+  for (let offset = 0; offset < rgba.length; offset += 4) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      rgba[offset + channel] = Math.max(
+        rgba[offset + channel],
+        Math.round(neutral.rgba[offset + channel] * 0.9),
+      );
+    }
+    // Lossy WebP is allowed to discard RGB under transparent pixels. Make this
+    // special fallback opaque and derive its glow from luminance in the shader.
+    rgba[offset + 3] = 255;
+  }
+  return { ...image, rgba };
+}
+
 async function cleanOilDrumAtlas(image) {
   // The original oil-drum atlas stores two circular end caps above the rectangular
   // body panel. Browser/image row conventions have varied across loaders and can put
@@ -379,6 +400,12 @@ for (const [materialPath, material] of [...usedMaterials].sort(([left], [right])
         if (/materials\/models\/props_2fort\/oildrum\d+\.vmt$/.test(materialPath)) {
           image = await cleanOilDrumAtlas(image);
         }
+        if (/materials\/models\/props_gameplay\/cap_point_base_(red|blue)\.vmt$/.test(materialPath)) {
+          const neutralTexture = vtfFiles.get('materials/models/props_gameplay/cap_point_base.vtf');
+          if (neutralTexture) {
+            image = restoreCapturePointReflection(image, decodeVTF(readArrayBuffer(neutralTexture)));
+          }
+        }
         const filename = `textures/${hashName(material.texture)}.webp`;
         const destination = path.join(OUTPUT, filename);
         const resize = image.width > 512 || image.height > 512
@@ -405,6 +432,11 @@ for (const [materialPath, material] of [...usedMaterials].sort(([left], [right])
     alphaTest: material.alphaTest,
     doubleSide: material.doubleSide,
     emissive: material.emissive,
+    selfIllumMode: material.emissive
+      ? (/materials\/models\/props_gameplay\/cap_point_base_(red|blue)\.vmt$/.test(materialPath)
+        ? 'luminance'
+        : 'alpha')
+      : 'none',
     unlit: material.unlit,
     noFog: material.noFog,
     color: material.color,
@@ -456,7 +488,7 @@ fs.writeFileSync(path.join(OUTPUT, 'props.json'), JSON.stringify(propsManifest))
 
 const materialsManifest = {
   format: 'source-material-library',
-  version: 1,
+  version: 2,
   materials: materialOutput,
   stats: {
     materials: Object.keys(materialOutput).length,
