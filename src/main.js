@@ -1,11 +1,16 @@
 import * as THREE from 'three';
 import { Capsule } from 'three/addons/math/Capsule.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { MeshBVH } from 'three-mesh-bvh';
 import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-follow-sun-shadows';
+const DATA_VERSION = '2026-12-01-rtx-style-post-fx';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -20,6 +25,26 @@ const PLAYER = {
 const PROP_COLLISION_CELL_SIZE = 8;
 const DOOR_OPEN_DISTANCE = 3.8;
 const DOOR_CLOSE_DISTANCE = 5;
+const GTAO_RESOLUTION_SCALE = 0.5;
+
+class TF2GTAOPass extends GTAOPass {
+  setSize(width, height) {
+    super.setSize(
+      Math.max(1, Math.round(width * GTAO_RESOLUTION_SCALE)),
+      Math.max(1, Math.round(height * GTAO_RESOLUTION_SCALE)),
+    );
+  }
+
+  _overrideVisibility() {
+    super._overrideVisibility();
+    this.scene.traverse((object) => {
+      if (object.visible && object.userData.excludeGTAO) {
+        object.visible = false;
+        this._visibilityCache.push(object);
+      }
+    });
+  }
+}
 
 const canvas = document.querySelector('#game');
 const loadingScreen = document.querySelector('#loading');
@@ -44,7 +69,7 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.12;
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = THREE.PCFShadowMap;
 // A camera-following shadow volume is refreshed on meaningful movement rather than
 // rerendering the whole TF2 scene into a shadow map every frame.
 renderer.shadowMap.autoUpdate = false;
@@ -86,6 +111,54 @@ const skySun = sun.clone();
 skySun.castShadow = false;
 skyScene.add(skySun);
 
+const composer = new EffectComposer(renderer);
+// Two-sample MSAA keeps the post-processing path from losing the clean geometry
+// edges that the direct renderer had before GTAO was introduced.
+composer.renderTarget1.samples = 2;
+composer.renderTarget2.samples = 2;
+const skyRenderPass = new RenderPass(skyScene, camera);
+const worldRenderPass = new RenderPass(scene, camera);
+worldRenderPass.clear = false;
+worldRenderPass.clearDepth = true;
+const gtaoPass = new TF2GTAOPass(
+  scene,
+  camera,
+  Math.round(window.innerWidth * GTAO_RESOLUTION_SCALE),
+  Math.round(window.innerHeight * GTAO_RESOLUTION_SCALE),
+);
+gtaoPass.output = GTAOPass.OUTPUT.Default;
+gtaoPass.blendIntensity = 0.78;
+gtaoPass.updateGtaoMaterial({
+  radius: 1.1,
+  distanceExponent: 1.25,
+  thickness: 1.4,
+  distanceFallOff: 0.82,
+  scale: 1.12,
+  samples: 8,
+  screenSpaceRadius: false,
+});
+gtaoPass.updatePdMaterial({
+  lumaPhi: 8,
+  depthPhi: 2,
+  normalPhi: 3,
+  radius: 6,
+  radiusExponent: 2,
+  rings: 2,
+  samples: 8,
+});
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.18,
+  0.35,
+  0.9,
+);
+const outputPass = new OutputPass();
+composer.addPass(skyRenderPass);
+composer.addPass(worldRenderPass);
+composer.addPass(gtaoPass);
+composer.addPass(bloomPass);
+composer.addPass(outputPass);
+
 let metadata;
 let materialLibrary;
 let mapMesh;
@@ -100,6 +173,7 @@ let hasEntered = false;
 let pointerLocked = false;
 let onGround = false;
 let flyMode = false;
+let rtxMode = true;
 let yaw = 0;
 let pitch = 0;
 let jumpQueued = false;
@@ -812,6 +886,11 @@ async function buildProps(buffer, propsData, mapData) {
       instances.castShadow =
         !group.skybox && !material.transparent && !isVisualOnlyProp(group.model);
       instances.receiveShadow = !group.skybox && material.isMeshLambertMaterial;
+      // Transparent cards become opaque rectangles under GTAO's normal override.
+      // Excluding them preserves foliage, glass, beams and waterfalls while solid
+      // props still create the contact occlusion that grounds them in the scene.
+      instances.userData.excludeGTAO =
+        group.skybox || material.transparent || material.alphaTest > 0 || isVisualOnlyProp(group.model);
       for (let index = 0; index < instanceCount; index += 1) {
         matrix.fromArray(group.matrices, index * 16);
         if (group.skybox) matrix.premultiply(skyboxTransform);
@@ -1069,7 +1148,9 @@ function updateHud(now) {
     : Math.hypot(velocity.x, velocity.z);
   speedLabel.textContent = `${speed.toFixed(1)} m/s`;
   groundLabel.textContent = flyMode ? 'FLY' : onGround ? 'GROUND' : 'AIR';
-  modeLabel.textContent = flyMode ? 'FLY MODE' : 'BSP LIVE';
+  modeLabel.textContent = flyMode
+    ? rtxMode ? 'FLY + RTX' : 'FLY MODE'
+    : rtxMode ? 'RTX MODE' : 'BSP LIVE';
   modeLabel.parentElement.classList.toggle('fly', flyMode);
 
   fpsFrames += 1;
@@ -1112,12 +1193,16 @@ function animate(now) {
     texture.offset.set(now * 0.000025, Math.sin(now * 0.00045) * 0.025);
   }
   // Source draws the 3D skybox first, then clears depth so playable geometry
-  // always covers it. Keeping the two scenes separate prevents skycards from
-  // cutting through distant buildings even when their transformed depth is nearer.
-  renderer.clear();
-  renderer.render(skyScene, camera);
-  renderer.clearDepth();
-  renderer.render(scene, camera);
+  // always covers it. The composer mirrors that order before GTAO, bloom and final
+  // tone mapping; disabling RTX mode falls back to the original direct path.
+  if (rtxMode) {
+    composer.render(delta);
+  } else {
+    renderer.clear();
+    renderer.render(skyScene, camera);
+    renderer.clearDepth();
+    renderer.render(scene, camera);
+  }
 }
 
 function requestGamePointer() {
@@ -1153,7 +1238,7 @@ document.addEventListener('mousemove', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (
-    ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'Space', 'ControlLeft', 'ControlRight',
+    ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'Space', 'ControlLeft', 'ControlRight',
       'ShiftLeft', 'ShiftRight'].includes(event.code)
   ) {
     event.preventDefault();
@@ -1165,6 +1250,9 @@ document.addEventListener('keydown', (event) => {
     jumpQueued = false;
     onGround = false;
   }
+  if (event.code === 'KeyG' && !event.repeat && ready) {
+    rtxMode = !rtxMode;
+  }
   if (event.code === 'Space' && !event.repeat && !flyMode) jumpQueued = true;
   if (event.code === 'KeyR' && ready) resetPlayer();
 });
@@ -1174,8 +1262,11 @@ document.addEventListener('keyup', (event) => keys.delete(event.code));
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+  const pixelRatio = Math.min(window.devicePixelRatio, 1.75);
+  renderer.setPixelRatio(pixelRatio);
   renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setPixelRatio(pixelRatio);
+  composer.setSize(window.innerWidth, window.innerHeight);
 });
 
 async function initialise() {
@@ -1218,7 +1309,7 @@ async function initialise() {
     const propCount = metadata.props.instanceCount + (metadata.skybox?.instanceCount || 0);
     menuStatus.textContent =
       `${metadata.stats.visibleTriangles.toLocaleString()} MAP TRIANGLES · ` +
-      `${propCount.toLocaleString()} PROPS · พร้อมเล่น`;
+      `${propCount.toLocaleString()} PROPS · RTX FX ON · พร้อมเล่น`;
     console.info(
       `Loaded ${materialLibrary.stats.textures} TF2 textures, ${propDrawGroups} draw groups, ` +
       `and ${propCollisionRecordCount} exact prop collision instances`,
