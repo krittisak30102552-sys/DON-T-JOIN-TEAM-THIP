@@ -119,12 +119,24 @@ def entity_offset(entity):
         return (0.0, 0.0, 0.0)
 
 
-def add_model_faces(bsp, model_index, visible, collision, lighting, offset=(0.0, 0.0, 0.0)):
+def add_model_faces(
+    bsp,
+    model_index,
+    visible,
+    collision,
+    lighting,
+    offset=(0.0, 0.0, 0.0),
+    excluded_faces=frozenset(),
+):
     model = bsp.MODELS[model_index]
     first = int(model.first_face)
     last = first + int(model.num_faces)
 
     for face_index in range(first, last):
+        # Geometry inside a Source 3D-skybox room is rendered from sky_camera,
+        # not at its compiled coordinates in the playable world.
+        if face_index in excluded_faces:
+            continue
         face = bsp.FACES[face_index]
         texture_info = bsp.TEXTURE_INFO[face.texture_info]
         texture_data = bsp.TEXTURE_DATA[texture_info.texture_data]
@@ -195,6 +207,65 @@ def source_prop_matrix(origin, pitch: float, yaw: float, roll: float):
     return [round(value, 6) for value in values]
 
 
+def leaf_index_at(bsp, origin):
+    """Follow model 0's BSP tree to find the leaf containing a Source point."""
+    node_index = int(bsp.MODELS[0].node)
+    while node_index >= 0:
+        node = bsp.NODES[node_index]
+        plane = bsp.PLANES[node.plane]
+        distance = (
+            float(plane.normal.x) * origin[0]
+            + float(plane.normal.y) * origin[1]
+            + float(plane.normal.z) * origin[2]
+            - float(plane.distance)
+        )
+        node_index = int(node.children[0 if distance >= 0 else 1])
+    return -node_index - 1
+
+
+def skybox_data(bsp):
+    cameras = bsp.ENTITIES.search(classname="sky_camera")
+    if not cameras:
+        return None
+
+    camera = cameras[0]
+    try:
+        origin = tuple(float(value) for value in camera.get("origin", "0 0 0").split())
+        scale = float(camera.get("scale", "16"))
+        if len(origin) != 3 or scale <= 0:
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    leaf_index = leaf_index_at(bsp, origin)
+    cluster = int(bsp.LEAVES[leaf_index].cluster)
+    if cluster < 0:
+        return None
+
+    # These faces seal the miniature skybox room. They must not be visible or
+    # collide at their raw BSP coordinates in the playable world.
+    faces = set()
+    for leaf in bsp.LEAVES:
+        if int(leaf.cluster) != cluster:
+            continue
+        first = int(leaf.first_leaf_face)
+        last = first + int(leaf.num_leaf_faces)
+        faces.update(int(index) for index in bsp.LEAF_FACES[first:last])
+
+    origin_web = (
+        origin[0] * SOURCE_UNIT_METRES,
+        origin[2] * SOURCE_UNIT_METRES,
+        -origin[1] * SOURCE_UNIT_METRES,
+    )
+    return {
+        "origin_source": origin,
+        "origin_web": origin_web,
+        "scale": scale,
+        "cluster": cluster,
+        "faces": faces,
+    }
+
+
 def static_prop_data(source: Path, bsp):
     data = source.read_bytes()
     game_offset, game_length = struct.unpack_from("<ii", data, 8 + 35 * 16)
@@ -222,18 +293,30 @@ def static_prop_data(source: Path, bsp):
             pitch = float(prop.angles.y)
             yaw = float(prop.angles.z)
             roll = float(prop.angles.x)
+            origin = (float(prop.origin.x), float(prop.origin.y), float(prop.origin.z))
             instances.append(
                 (
                     sprp.model_names[prop.name_index].replace("\\", "/").lower(),
                     int(prop.skin),
-                    source_prop_matrix(prop.origin, pitch, yaw, roll),
+                    source_prop_matrix(origin, pitch, yaw, roll),
+                    origin,
                 )
             )
         return [name.replace("\\", "/").lower() for name in sprp.model_names], instances
     return [], []
 
 
-def prop_groups(source: Path, bsp):
+def grouped_instances(instances):
+    grouped = defaultdict(list)
+    for model, skin, matrix, _origin in instances:
+        grouped[(model, skin)].extend(matrix)
+    return [
+        {"model": model, "skin": skin, "matrices": matrices}
+        for (model, skin), matrices in sorted(grouped.items())
+    ]
+
+
+def prop_groups(source: Path, bsp, skybox):
     _models, instances = static_prop_data(source, bsp)
 
     # Dynamic/physics props are still displayed in their compiled start position.
@@ -249,15 +332,23 @@ def prop_groups(source: Path, bsp):
             skin = int(entity.get("skin", "0"))
         except (TypeError, ValueError):
             continue
-        instances.append((model, skin, source_prop_matrix(origin, *angles)))
+        instances.append((model, skin, source_prop_matrix(origin, *angles), origin))
 
-    grouped = defaultdict(list)
-    for model, skin, matrix in instances:
-        grouped[(model, skin)].extend(matrix)
-    return [
-        {"model": model, "skin": skin, "matrices": matrices}
-        for (model, skin), matrices in sorted(grouped.items())
-    ], len(instances)
+    main_instances = []
+    sky_instances = []
+    for instance in instances:
+        leaf = bsp.LEAVES[leaf_index_at(bsp, instance[3])]
+        if skybox and int(leaf.cluster) == skybox["cluster"]:
+            sky_instances.append(instance)
+        else:
+            main_instances.append(instance)
+
+    return (
+        grouped_instances(main_instances),
+        len(main_instances),
+        grouped_instances(sky_instances),
+        len(sky_instances),
+    )
 
 
 def export_map(source: Path, output_dir: Path):
@@ -270,7 +361,16 @@ def export_map(source: Path, output_dir: Path):
 
     visible = defaultdict(list)
     collision = []
-    add_model_faces(bsp, 0, visible, collision, lighting)
+    skybox = skybox_data(bsp)
+    skybox_faces = skybox["faces"] if skybox else frozenset()
+    add_model_faces(
+        bsp,
+        0,
+        visible,
+        collision,
+        lighting,
+        excluded_faces=skybox_faces,
+    )
 
     # Add genuinely static brush entities. Doors and gameplay triggers are omitted so
     # a standalone explorer cannot get trapped behind Source I/O-controlled geometry.
@@ -358,11 +458,21 @@ def export_map(source: Path, output_dir: Path):
         "min": [min(bounds_points[0][i], bounds_points[1][i]) for i in range(3)],
         "max": [max(bounds_points[0][i], bounds_points[1][i]) for i in range(3)],
     }
-    props, prop_count = prop_groups(source, bsp)
+    props, prop_count, sky_props, sky_prop_count = prop_groups(source, bsp, skybox)
+    skybox_metadata = None
+    if skybox:
+        skybox_metadata = {
+            "origin": list(skybox["origin_web"]),
+            "scale": skybox["scale"],
+            "cluster": skybox["cluster"],
+            "groups": sky_props,
+            "instanceCount": sky_prop_count,
+            "excludedWorldFaces": len(skybox_faces),
+        }
 
     metadata = {
         "format": "bsp-web-triangles",
-        "version": 1,
+        "version": 2,
         "name": map_name,
         "source": source.name,
         "bspVersion": bsp.version,
@@ -384,6 +494,7 @@ def export_map(source: Path, output_dir: Path):
         },
         "groups": groups,
         "props": {"groups": props, "instanceCount": prop_count},
+        "skybox": skybox_metadata,
         "spawn": {"position": list(spawn), "yaw": math.radians(angles[1] - 90.0)},
         "bounds": bounds,
         "stats": {
@@ -395,7 +506,13 @@ def export_map(source: Path, output_dir: Path):
     }
     metadata_path.write_text(json.dumps(metadata, separators=(",", ":")), encoding="utf-8")
     print(f"Exported {metadata['stats']['visibleTriangles']:,} visible triangles")
-    print(f"Added {metadata['stats']['triangles'] - metadata['stats']['visibleTriangles']:,} collision-only triangles")
+    collision_triangles = metadata["stats"]["triangles"] - metadata["stats"]["visibleTriangles"]
+    print(f"Added {collision_triangles:,} collision-only triangles")
+    if skybox:
+        print(
+            f"Separated {len(skybox_faces):,} skybox faces and "
+            f"{sky_prop_count:,} skybox props from the playable world"
+        )
     print(f"Wrote {binary_path} ({len(binary) / 1024 / 1024:.2f} MiB)")
     print(f"Wrote {metadata_path}")
 
