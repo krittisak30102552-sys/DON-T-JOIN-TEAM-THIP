@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-solid-flight';
+const DATA_VERSION = '2026-12-01-solid-surfaces';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -958,7 +958,7 @@ async function initialise() {
     const propsData = await propsResponse.json();
 
     setLoading(0.1, 'กำลังโหลด geometry จาก BSP...');
-    const mapBuffer = await fetchBinaryWithProgress(`${MAP_URL}.bin`, (progress) => {
+    const mapBuffer = await fetchBinaryWithProgress(`${MAP_URL}.bin?v=${DATA_VERSION}`, (progress) => {
       setLoading(0.1 + progress * 0.2, 'กำลังโหลด geometry จาก BSP...');
     });
 
@@ -967,7 +967,7 @@ async function initialise() {
     await buildMap(mapBuffer, metadata);
 
     setLoading(0.61, 'กำลังโหลดโมเดลของตกแต่ง...');
-    const propsBuffer = await fetchBinaryWithProgress(`${TF2_URL}/props.bin`, (progress) => {
+    const propsBuffer = await fetchBinaryWithProgress(`${TF2_URL}/props.bin?v=${DATA_VERSION}`, (progress) => {
       setLoading(0.61 + progress * 0.22, 'กำลังโหลดโมเดลของตกแต่ง...');
     });
     const propDrawGroups = await buildProps(propsBuffer, propsData, metadata);
