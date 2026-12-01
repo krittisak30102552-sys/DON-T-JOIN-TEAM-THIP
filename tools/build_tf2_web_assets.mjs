@@ -120,6 +120,18 @@ function truthy(value) {
   return value !== undefined && !['0', 'false', 'no', ''].includes(String(value).toLowerCase());
 }
 
+function colourValue(value) {
+  if (!value) return null;
+  const channels = String(value)
+    .replace(/[\[\]{}]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .slice(0, 3)
+    .map(Number);
+  if (channels.length !== 3 || channels.some((channel) => !Number.isFinite(channel))) return null;
+  return channels.map((channel) => Math.max(0, Math.min(1, channel > 1 ? channel / 255 : channel)));
+}
+
 function categoryFor(value) {
   const name = value.toLowerCase();
   // A water directory denotes a surface material; names such as water_pipes,
@@ -156,6 +168,9 @@ function inspectMaterial(materialPath, fallbackCategory = '') {
     alphaTest,
     doubleSide: truthy(parsed.values.get('$nocull')) || alphaTest,
     emissive: truthy(parsed.values.get('$selfillum')) || shader === 'unlitgeneric',
+    unlit: shader === 'unlitgeneric',
+    noFog: truthy(parsed.values.get('$nofog')),
+    color: colourValue(parsed.values.get('$color2') || parsed.values.get('$color')),
     category: fallbackCategory || categoryFor(key),
     missing: parsed.missing,
   };
@@ -358,6 +373,9 @@ for (const [materialPath, material] of [...usedMaterials].sort(([left], [right])
     alphaTest: material.alphaTest,
     doubleSide: material.doubleSide,
     emissive: material.emissive,
+    unlit: material.unlit,
+    noFog: material.noFog,
+    color: material.color,
   };
 }
 

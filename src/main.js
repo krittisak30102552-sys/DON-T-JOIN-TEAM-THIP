@@ -5,6 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
+const DATA_VERSION = '2026-12-01-clip-fix';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -58,6 +59,7 @@ let metadata;
 let materialLibrary;
 let mapMesh;
 let collisionGeometry;
+let propCollisionGeometry;
 let propRoot;
 let skyboxRoot;
 let ready = false;
@@ -223,6 +225,10 @@ async function loadSourceTexture(filename) {
       textureLoader.loadAsync(`${TF2_URL}/${filename}`).then((texture) => {
         texture.wrapS = THREE.RepeatWrapping;
         texture.wrapT = THREE.RepeatWrapping;
+        // Source model/BSP UVs and decoded VTF pixels both use a top-left origin.
+        // Three.js flips uploaded images by default, which made foliage sample the
+        // wrong half of its atlas and produced the torn black/white cards on video.
+        texture.flipY = false;
         texture.colorSpace = THREE.SRGBColorSpace;
         texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
         return texture;
@@ -242,13 +248,16 @@ async function sourceMaterial(materialKey, category = 'default', lit = false, fo
     const isWorldWater = !lit && sourceCategory === 'water';
     // Material names such as water_pipes and water_machinery are ordinary opaque
     // metal props. Transparency must follow the VMT shader/flags, not a filename.
-    const transparent = Boolean(source.transparent) || sourceCategory === 'glass' || isWorldWater;
+    // Alpha-tested foliage is a depth-writing cutout; treating it as blended is what
+    // caused dozens of tree cards to show through each other in the recording.
+    const blended = Boolean(source.transparent) && !source.alphaTest;
+    const transparent = blended || sourceCategory === 'glass' || isWorldWater;
     const map = (await loadSourceTexture(source.texture)) ||
       makeTexture(sourceCategory, renderer.capabilities.getMaxAnisotropy());
     const common = {
       map,
       side: !lit || source.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
-      fog,
+      fog: fog && !source.noFog,
       transparent,
       opacity: isWorldWater ? 0.76 : sourceCategory === 'glass' && !source.texture ? 0.58 : 1,
       depthWrite: !transparent,
@@ -266,10 +275,18 @@ async function sourceMaterial(materialKey, category = 'default', lit = false, fo
         specular: 0xd9fbff,
         shininess: 95,
       });
+    } else if (lit && source.unlit) {
+      const color = source.color
+        ? new THREE.Color().setRGB(...source.color)
+        : new THREE.Color(0xffffff);
+      material = new THREE.MeshBasicMaterial({ ...common, color });
     } else if (lit) {
+      const color = source.color
+        ? new THREE.Color().setRGB(...source.color)
+        : new THREE.Color(source.emissive ? 0xffffff : 0xd8d8d8);
       material = new THREE.MeshLambertMaterial({
         ...common,
-        color: source.emissive ? 0xffffff : 0xd8d8d8,
+        color,
         emissive: source.emissive ? 0x777166 : 0x000000,
       });
     } else {
@@ -317,6 +334,48 @@ async function buildMap(buffer, mapData) {
   });
 }
 
+const boxTriangleCorners = [
+  0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+  0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2,
+  0, 4, 6, 0, 6, 2, 1, 3, 7, 1, 7, 5,
+];
+
+function modelBounds(model, positions) {
+  const bounds = new THREE.Box3();
+  const point = new THREE.Vector3();
+  for (const mesh of model.meshes) {
+    const start = mesh.vertexOffset * 3;
+    const end = start + mesh.vertexCount * 3;
+    for (let offset = start; offset < end; offset += 3) {
+      point.fromArray(positions, offset);
+      bounds.expandByPoint(point);
+    }
+  }
+  return bounds;
+}
+
+function appendCollisionBox(target, bounds, matrix) {
+  const corners = [];
+  for (let index = 0; index < 8; index += 1) {
+    corners.push(
+      new THREE.Vector3(
+        index & 1 ? bounds.max.x : bounds.min.x,
+        index & 2 ? bounds.max.y : bounds.min.y,
+        index & 4 ? bounds.max.z : bounds.min.z,
+      ).applyMatrix4(matrix),
+    );
+  }
+  for (const corner of boxTriangleCorners) {
+    const point = corners[corner];
+    target.push(point.x, point.y, point.z);
+  }
+}
+
+function forceSceneryCollision(model) {
+  return /models\/props_forest\/(cliff|rock)/.test(model) ||
+    /models\/props_foliage\/tree_pine01_(4|8)cluster/.test(model);
+}
+
 async function buildProps(buffer, propsData, mapData) {
   const { attributes, vertexCount, indexCount } = propsData;
   const positions = new Float32Array(buffer, attributes.position.offset, vertexCount * 3);
@@ -355,6 +414,33 @@ async function buildProps(buffer, propsData, mapData) {
     skyboxTransform.makeScale(scale, scale, scale);
     skyboxTransform.setPosition(-x * scale, -y * scale, -z * scale);
   }
+
+  // The BSP records which props use VPhysics collision. Coarse oriented boxes are
+  // enough to keep the player camera outside their meshes without expanding 1.7M
+  // instanced triangles into another heavyweight runtime stream.
+  const collisionPositions = [];
+  const boundsCache = new Map();
+  for (const group of propGroups) {
+    if (group.skybox) continue;
+    const collisionMatrices = forceSceneryCollision(group.model)
+      ? group.matrices
+      : group.collisionMatrices || [];
+    if (!collisionMatrices.length) continue;
+    const model = propsData.models[group.model];
+    if (!model) continue;
+    if (!boundsCache.has(group.model)) boundsCache.set(group.model, modelBounds(model, positions));
+    const bounds = boundsCache.get(group.model);
+    for (let offset = 0; offset < collisionMatrices.length; offset += 16) {
+      matrix.fromArray(collisionMatrices, offset);
+      appendCollisionBox(collisionPositions, bounds, matrix);
+    }
+  }
+  propCollisionGeometry = new THREE.BufferGeometry();
+  propCollisionGeometry.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute(collisionPositions, 3),
+  );
+
   let drawGroups = 0;
 
   for (const group of propGroups) {
@@ -439,18 +525,23 @@ function resolveCollisions() {
   tempBox.min.addScalar(-playerCapsule.radius);
   tempBox.max.addScalar(playerCapsule.radius);
 
-  collisionGeometry.boundsTree.shapecast({
-    intersectsBounds: (box) => box.intersectsBox(tempBox),
-    intersectsTriangle: (triangle) => {
-      const distance = triangle.closestPointToSegment(capsuleSegment, trianglePoint, capsulePoint);
-      if (distance < playerCapsule.radius) {
-        const depth = playerCapsule.radius - distance;
-        const direction = capsulePoint.sub(trianglePoint).normalize();
-        playerCapsule.start.addScaledVector(direction, depth);
-        playerCapsule.end.addScaledVector(direction, depth);
-      }
-    },
-  });
+  const geometries = [collisionGeometry, propCollisionGeometry].filter(
+    (geometry) => geometry?.boundsTree,
+  );
+  for (const geometry of geometries) {
+    geometry.boundsTree.shapecast({
+      intersectsBounds: (box) => box.intersectsBox(tempBox),
+      intersectsTriangle: (triangle) => {
+        const distance = triangle.closestPointToSegment(capsuleSegment, trianglePoint, capsulePoint);
+        if (distance < playerCapsule.radius) {
+          const depth = playerCapsule.radius - distance;
+          const direction = capsulePoint.sub(trianglePoint).normalize();
+          playerCapsule.start.addScaledVector(direction, depth);
+          playerCapsule.end.addScaledVector(direction, depth);
+        }
+      },
+    });
+  }
 
   const correction = tempVector.subVectors(playerCapsule.start, before);
   onGround = correction.y > Math.abs(correction.x) * 0.2 + Math.abs(correction.z) * 0.2 + 0.0001;
@@ -588,9 +679,9 @@ async function initialise() {
   try {
     setLoading(0.04, 'กำลังอ่านข้อมูลแมพและ TF2 assets...');
     const [metadataResponse, materialResponse, propsResponse] = await Promise.all([
-      fetch(`${MAP_URL}.json`),
-      fetch(`${TF2_URL}/materials.json`),
-      fetch(`${TF2_URL}/props.json`),
+      fetch(`${MAP_URL}.json?v=${DATA_VERSION}`),
+      fetch(`${TF2_URL}/materials.json?v=${DATA_VERSION}`),
+      fetch(`${TF2_URL}/props.json?v=${DATA_VERSION}`),
     ]);
     if (!metadataResponse.ok) throw new Error(`ไม่พบ metadata ของแมพ (${metadataResponse.status})`);
     if (!materialResponse.ok) throw new Error(`ไม่พบ TF2 materials (${materialResponse.status})`);
@@ -616,6 +707,12 @@ async function initialise() {
 
     setLoading(0.94, 'กำลังสร้างระบบชน...');
     await new Promise((resolve) => requestAnimationFrame(resolve));
+    if (propCollisionGeometry.getAttribute('position').count) {
+      propCollisionGeometry.boundsTree = new MeshBVH(propCollisionGeometry, {
+        maxLeafTris: 12,
+        indirect: true,
+      });
+    }
     spawn.fromArray(metadata.spawn.position);
     resetPlayer();
     ready = true;

@@ -300,6 +300,7 @@ def static_prop_data(source: Path, bsp):
                     int(prop.skin),
                     source_prop_matrix(origin, pitch, yaw, roll),
                     origin,
+                    int(prop.solid_mode) != 0,
                 )
             )
         return [name.replace("\\", "/").lower() for name in sprp.model_names], instances
@@ -307,12 +308,19 @@ def static_prop_data(source: Path, bsp):
 
 
 def grouped_instances(instances):
-    grouped = defaultdict(list)
-    for model, skin, matrix, _origin in instances:
-        grouped[(model, skin)].extend(matrix)
+    grouped = defaultdict(lambda: {"matrices": [], "collision_matrices": []})
+    for model, skin, matrix, _origin, solid in instances:
+        grouped[(model, skin)]["matrices"].extend(matrix)
+        if solid:
+            grouped[(model, skin)]["collision_matrices"].extend(matrix)
     return [
-        {"model": model, "skin": skin, "matrices": matrices}
-        for (model, skin), matrices in sorted(grouped.items())
+        {
+            "model": model,
+            "skin": skin,
+            "matrices": values["matrices"],
+            "collisionMatrices": values["collision_matrices"],
+        }
+        for (model, skin), values in sorted(grouped.items())
     ]
 
 
@@ -330,9 +338,10 @@ def prop_groups(source: Path, bsp, skybox):
             if len(origin) != 3 or len(angles) != 3:
                 continue
             skin = int(entity.get("skin", "0"))
+            solid = int(entity.get("solid", "0")) != 0
         except (TypeError, ValueError):
             continue
-        instances.append((model, skin, source_prop_matrix(origin, *angles), origin))
+        instances.append((model, skin, source_prop_matrix(origin, *angles), origin, solid))
 
     main_instances = []
     sky_instances = []
@@ -472,7 +481,7 @@ def export_map(source: Path, output_dir: Path):
 
     metadata = {
         "format": "bsp-web-triangles",
-        "version": 2,
+        "version": 3,
         "name": map_name,
         "source": source.name,
         "bspVersion": bsp.version,
