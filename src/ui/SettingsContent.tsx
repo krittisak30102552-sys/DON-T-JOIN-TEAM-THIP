@@ -31,6 +31,22 @@ export function SettingsContent({ onEditLayout }: { onEditLayout: () => void }) 
         <Slider label="เสียงบรรยากาศรอบแมพ" value={s.ambient} min={0} max={1} step={0.01} onChange={(v) => setSettings({ ambient: v })} format={(v) => `${Math.round(v * 100)}%`} />
       </Section>
 
+      <Section title="ภาพ / Graphics" icon="✨">
+        <Segmented
+          label="คุณภาพการเรนเดอร์"
+          value={s.quality}
+          options={[
+            { value: "auto", label: "อัตโนมัติ" },
+            { value: "beauty", label: "ภาพสวย" },
+            { value: "smooth", label: "ลื่น" },
+          ]}
+          onChange={(v) => setSettings({ quality: v })}
+        />
+        <p className="text-[0.68rem] leading-relaxed text-white/45">
+          อัตโนมัติจะรักษาภาพเต็มคุณภาพไว้ก่อน แล้วลดเฉพาะความละเอียดเรนเดอร์เมื่อเฟรมตก โดยไม่ปิดเงา, GTAO หรือ Bloom
+        </p>
+      </Section>
+
       <Section title="กล้อง / Camera" icon="🎥">
         <Slider label="ความไวกล้อง" hint="เมาส์ / นิ้ว" value={s.sens} min={0.2} max={3} step={0.05} onChange={(v) => setSettings({ sens: v })} format={(v) => `${v.toFixed(2)}x`} />
         <Slider label="มุมมอง (FOV)" value={s.fov} min={55} max={110} step={1} onChange={(v) => setSettings({ fov: v })} format={(v) => `${v}°`} />

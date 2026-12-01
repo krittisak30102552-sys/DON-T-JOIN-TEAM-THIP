@@ -7,6 +7,8 @@ export interface PlayerState {
   flying: boolean;
   grounded: boolean;
   rtx: boolean;
+  quality: "auto" | "beauty" | "smooth";
+  renderScale: number;
   x: number;
   y: number; // feet
   z: number;
@@ -61,6 +63,7 @@ export interface GXApi {
   respawn(): void;
   setFlying(b: boolean): void;
   toggleRtx(): void;
+  setRenderQuality(v: "auto" | "beauty" | "smooth"): void;
   setFov(v: number): void;
   look(dx: number, dy: number): void;
   teleport(x: number, y: number, z: number, yaw?: number): void;

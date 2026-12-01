@@ -26,13 +26,21 @@ const PROP_COLLISION_CELL_SIZE = 8;
 const DOOR_OPEN_DISTANCE = 3.8;
 const DOOR_CLOSE_DISTANCE = 5;
 // Balanced defaults: RTX remains enabled, but expensive off-screen buffers no longer
-// run at near-2x device resolution. Coarse-pointer devices get a lower safe cap.
+// run at near-2x device resolution. Auto quality only trims render resolution when a
+// device cannot sustain smooth play; every lighting/effect pass remains enabled.
 const COARSE_POINTER = window.matchMedia?.('(pointer: coarse)').matches ?? false;
 const PIXEL_RATIO_CAP = COARSE_POINTER ? 1.2 : 1.5;
+const AUTO_PIXEL_RATIO_MIN = COARSE_POINTER ? 0.75 : 0.85;
 const GTAO_RESOLUTION_SCALE = 0.4;
+const BLOOM_RESOLUTION_SCALE = 0.7;
 const SHADOW_MAP_SIZE = 1536;
 const SHADOW_FOCUS_STEP = 1.5;
 const SHADOW_REFRESH_INTERVAL = 160;
+const IDLE_RENDER_INTERVAL = 50;
+const ADAPTIVE_SAMPLE_INTERVAL = 2400;
+const ADAPTIVE_RAISE_COOLDOWN = 9000;
+const ADAPTIVE_LOWER_FRAME_MS = 19.5;
+const ADAPTIVE_RAISE_FRAME_MS = 17.2;
 
 class TF2GTAOPass extends GTAOPass {
   setSize(width, height) {
@@ -43,13 +51,29 @@ class TF2GTAOPass extends GTAOPass {
   }
 
   _overrideVisibility() {
-    super._overrideVisibility();
+    // GTAOPass normally traverses once for points/lines. Include TF2's transparent
+    // and double-sided exclusions in that same walk instead of traversing the whole
+    // scene twice for every rendered frame.
     this.scene.traverse((object) => {
-      if (object.visible && object.userData.excludeGTAO) {
+      if (
+        object.visible &&
+        (object.isPoints || object.isLine || object.isLine2 || object.userData.excludeGTAO)
+      ) {
         object.visible = false;
         this._visibilityCache.push(object);
       }
     });
+  }
+}
+
+class TF2BloomPass extends UnrealBloomPass {
+  setSize(width, height) {
+    // Bloom is deliberately soft, so a 70% source is visually equivalent after the
+    // five blur mips while cutting the bloom chain's pixel work roughly in half.
+    super.setSize(
+      Math.max(1, Math.round(width * BLOOM_RESOLUTION_SCALE)),
+      Math.max(1, Math.round(height * BLOOM_RESOLUTION_SCALE)),
+    );
   }
 }
 
@@ -69,8 +93,19 @@ const groundLabel = document.querySelector('#ground-state');
 const modeLabel = document.querySelector('#mode-state');
 const fpsLabel = document.querySelector('#fps');
 
+function maxRenderPixelRatio() {
+  return Math.min(window.devicePixelRatio || 1, PIXEL_RATIO_CAP);
+}
+
+function minRenderPixelRatio() {
+  return Math.min(maxRenderPixelRatio(), AUTO_PIXEL_RATIO_MIN);
+}
+
+let renderQualityMode = 'auto';
+let renderPixelRatio = maxRenderPixelRatio();
+
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP));
+renderer.setPixelRatio(renderPixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -163,8 +198,11 @@ gtaoPass.updatePdMaterial({
   rings: 2,
   samples: 6,
 });
-const bloomPass = new UnrealBloomPass(
-  new THREE.Vector2(window.innerWidth, window.innerHeight),
+const bloomPass = new TF2BloomPass(
+  new THREE.Vector2(
+    window.innerWidth * BLOOM_RESOLUTION_SCALE,
+    window.innerHeight * BLOOM_RESOLUTION_SCALE,
+  ),
   0.18,
   0.35,
   0.9,
@@ -175,6 +213,90 @@ composer.addPass(worldRenderPass);
 composer.addPass(gtaoPass);
 composer.addPass(bloomPass);
 composer.addPass(outputPass);
+
+let adaptiveElapsed = 0;
+let adaptiveFrameTime = 0;
+let adaptiveFrameCount = 0;
+let adaptiveWarmupUntil = performance.now() + 3000;
+let lastAdaptiveChange = performance.now();
+
+function resetAdaptiveSampling(now = performance.now(), warmup = false) {
+  adaptiveElapsed = 0;
+  adaptiveFrameTime = 0;
+  adaptiveFrameCount = 0;
+  if (warmup) adaptiveWarmupUntil = now + 3000;
+}
+
+function applyRenderPixelRatio(value, reason) {
+  const minimum = minRenderPixelRatio();
+  const maximum = maxRenderPixelRatio();
+  const next = THREE.MathUtils.clamp(
+    Math.round(THREE.MathUtils.clamp(value, minimum, maximum) * 20) / 20,
+    minimum,
+    maximum,
+  );
+  if (Math.abs(next - renderPixelRatio) < 0.001) return false;
+  renderPixelRatio = next;
+  renderer.setPixelRatio(next);
+  composer.setPixelRatio(next);
+  if (reason) console.info(`Render scale ${next.toFixed(2)}x (${reason})`);
+  return true;
+}
+
+function smoothQualityPixelRatio() {
+  return Math.max(minRenderPixelRatio(), maxRenderPixelRatio() * 0.8);
+}
+
+function applyRenderQualityMode(value) {
+  const next = ['auto', 'beauty', 'smooth'].includes(value) ? value : 'auto';
+  if (renderQualityMode === next) return;
+  renderQualityMode = next;
+  const now = performance.now();
+  const target = next === 'smooth'
+    ? smoothQualityPixelRatio()
+    : maxRenderPixelRatio();
+  applyRenderPixelRatio(target, `quality: ${next}`);
+  lastAdaptiveChange = now;
+  resetAdaptiveSampling(now, true);
+}
+
+function updateAdaptiveResolution(delta, now) {
+  if (
+    renderQualityMode !== 'auto' ||
+    !ready ||
+    !pointerLocked ||
+    document.hidden ||
+    now < adaptiveWarmupUntil
+  ) {
+    resetAdaptiveSampling(now);
+    return;
+  }
+
+  const frameMs = delta * 1000;
+  // Ignore one-off stalls (tab switches, shader compilation and asset decoding).
+  // Resolution scaling should react to sustained GPU load rather than a single hitch.
+  if (frameMs <= 0 || frameMs >= 50) return;
+  adaptiveElapsed += frameMs;
+  adaptiveFrameTime += frameMs;
+  adaptiveFrameCount += 1;
+  if (adaptiveElapsed < ADAPTIVE_SAMPLE_INTERVAL || adaptiveFrameCount < 30) return;
+
+  const averageFrameMs = adaptiveFrameTime / adaptiveFrameCount;
+  const minimum = minRenderPixelRatio();
+  const maximum = maxRenderPixelRatio();
+  let changed = false;
+  if (averageFrameMs > ADAPTIVE_LOWER_FRAME_MS && renderPixelRatio > minimum + 0.01) {
+    changed = applyRenderPixelRatio(renderPixelRatio - 0.1, 'auto: stabilise frame rate');
+  } else if (
+    averageFrameMs < ADAPTIVE_RAISE_FRAME_MS &&
+    now - lastAdaptiveChange >= ADAPTIVE_RAISE_COOLDOWN &&
+    renderPixelRatio < maximum - 0.01
+  ) {
+    changed = applyRenderPixelRatio(renderPixelRatio + 0.05, 'auto: restore detail');
+  }
+  if (changed) lastAdaptiveChange = now;
+  resetAdaptiveSampling(now);
+}
 
 let metadata;
 let materialLibrary;
@@ -198,6 +320,7 @@ let lastTime = performance.now();
 let fpsTime = lastTime;
 let fpsFrames = 0;
 let lastHudUpdate = 0;
+let lastIdleRender = Number.NEGATIVE_INFINITY;
 let lastShadowRefresh = Number.NEGATIVE_INFINITY;
 let shadowRefreshPending = false;
 
@@ -1234,8 +1357,21 @@ function updateSunShadow() {
 
 function animate(now) {
   requestAnimationFrame(animate);
+  if (document.hidden) {
+    lastTime = now;
+    resetAdaptiveSampling(now, true);
+    return;
+  }
+
+  // Menus and pause overlays do not need a full RTX render at display refresh rate.
+  // Keeping the scene at 20 Hz leaves the browser's UI compositor responsive and
+  // avoids burning GPU time while gameplay is stopped, without lowering image quality.
+  if (!pointerLocked && now - lastIdleRender < IDLE_RENDER_INTERVAL) return;
+  if (!pointerLocked) lastIdleRender = now;
+
   const delta = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
+  updateAdaptiveResolution(delta, now);
 
   window.GX?.frame(delta, now);
   if (ready && pointerLocked) updatePlayer(delta);
@@ -1283,6 +1419,7 @@ document.addEventListener('pointerlockchange', () => {
     menu.classList.add('hidden');
     toast.classList.remove('show');
     hud.classList.remove('hidden');
+    resetAdaptiveSampling(performance.now(), true);
     window.dispatchEvent(new Event('gx-resume'));
   } else if (hasEntered) {
     keys.clear();
@@ -1322,14 +1459,34 @@ document.addEventListener('keydown', (event) => {
 
 document.addEventListener('keyup', (event) => keys.delete(event.code));
 
-window.addEventListener('resize', () => {
+let resizeRequest = 0;
+function resizeViewport() {
+  resizeRequest = 0;
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
-  const pixelRatio = Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP);
-  renderer.setPixelRatio(pixelRatio);
+  const target = renderQualityMode === 'beauty'
+    ? maxRenderPixelRatio()
+    : renderQualityMode === 'smooth'
+      ? smoothQualityPixelRatio()
+      : THREE.MathUtils.clamp(
+        renderPixelRatio,
+        minRenderPixelRatio(),
+        maxRenderPixelRatio(),
+      );
+  applyRenderPixelRatio(target, 'viewport change');
   renderer.setSize(window.innerWidth, window.innerHeight);
-  composer.setPixelRatio(pixelRatio);
   composer.setSize(window.innerWidth, window.innerHeight);
+  resetAdaptiveSampling(performance.now(), true);
+}
+
+window.addEventListener('resize', () => {
+  if (resizeRequest) cancelAnimationFrame(resizeRequest);
+  resizeRequest = requestAnimationFrame(resizeViewport);
+});
+
+document.addEventListener('visibilitychange', () => {
+  lastTime = performance.now();
+  resetAdaptiveSampling(lastTime, true);
 });
 
 async function initialise() {
@@ -1431,6 +1588,7 @@ window.GX = (() => {
       menu.classList.add('hidden');
       toast.classList.remove('show');
       hud.classList.remove('hidden');
+      resetAdaptiveSampling(performance.now(), true);
       emit('gx-resume');
     },
     resume() {
@@ -1482,6 +1640,9 @@ window.GX = (() => {
     toggleRtx() {
       rtxMode = !rtxMode;
     },
+    setRenderQuality(value) {
+      applyRenderQualityMode(value);
+    },
     setFov(value) {
       camera.fov = value;
       camera.updateProjectionMatrix();
@@ -1510,6 +1671,8 @@ window.GX = (() => {
         flying: flyMode,
         grounded: onGround,
         rtx: rtxMode,
+        quality: renderQualityMode,
+        renderScale: renderPixelRatio,
         x: camera.position.x,
         y: playerCapsule.start.y - PLAYER.radius,
         z: camera.position.z,
