@@ -38,22 +38,28 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.12;
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x8ba9b5);
 scene.fog = new THREE.FogExp2(0x708c94, 0.0055);
+const skyScene = new THREE.Scene();
+skyScene.background = new THREE.Color(0x8ba9b5);
+skyScene.fog = new THREE.Fog(0x78859e, 0, 508);
+renderer.autoClear = false;
 
 const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.035, 650);
 camera.rotation.order = 'YXZ';
-scene.add(camera);
 scene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 1.75));
+skyScene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 1.75));
 const sun = new THREE.DirectionalLight(0xffe5bd, 1.35);
 sun.position.set(-70, 110, 35);
 scene.add(sun);
+const skySun = sun.clone();
+skyScene.add(skySun);
 
 let metadata;
 let materialLibrary;
 let mapMesh;
 let collisionGeometry;
 let propRoot;
+let skyboxRoot;
 let ready = false;
 let hasEntered = false;
 let pointerLocked = false;
@@ -81,6 +87,7 @@ const capsulePoint = new THREE.Vector3();
 const textureLoader = new THREE.TextureLoader();
 const textureCache = new Map();
 const materialCache = new Map();
+const waterTextures = new Set();
 
 function setLoading(progress, message) {
   const amount = Math.max(0, Math.min(1, progress));
@@ -225,8 +232,8 @@ async function loadSourceTexture(filename) {
   return textureCache.get(filename);
 }
 
-async function sourceMaterial(materialKey, category = 'default', lit = false) {
-  const cacheKey = `${lit ? 'prop' : 'world'}:${materialKey}`;
+async function sourceMaterial(materialKey, category = 'default', lit = false, fog = true, variant = '') {
+  const cacheKey = `${lit ? 'prop' : 'world'}:${fog ? 'fog' : 'clear'}:${variant}:${materialKey}`;
   if (materialCache.has(cacheKey)) return materialCache.get(cacheKey);
 
   const promise = (async () => {
@@ -238,19 +245,33 @@ async function sourceMaterial(materialKey, category = 'default', lit = false) {
     const common = {
       map,
       side: !lit || source.doubleSide || transparent ? THREE.DoubleSide : THREE.FrontSide,
-      fog: true,
+      fog,
       transparent,
-      opacity: sourceCategory === 'glass' && !source.texture ? 0.58 : 1,
+      opacity: sourceCategory === 'water' ? 0.76 : sourceCategory === 'glass' && !source.texture ? 0.58 : 1,
       depthWrite: !transparent,
       alphaTest: source.alphaTest ? 0.42 : 0,
     };
-    const material = lit
-      ? new THREE.MeshLambertMaterial({
-          ...common,
-          color: source.emissive ? 0xffffff : 0xd8d8d8,
-          emissive: source.emissive ? 0x777166 : 0x000000,
-        })
-      : new THREE.MeshBasicMaterial({ ...common, vertexColors: true });
+    let material;
+    if (!lit && sourceCategory === 'water') {
+      // Source water is a shader rather than a flat diffuse texture. A translucent,
+      // highlighted surface keeps the channel readable without shipping cubemaps.
+      waterTextures.add(map);
+      material = new THREE.MeshPhongMaterial({
+        ...common,
+        vertexColors: true,
+        color: 0x9bd7df,
+        specular: 0xd9fbff,
+        shininess: 95,
+      });
+    } else if (lit) {
+      material = new THREE.MeshLambertMaterial({
+        ...common,
+        color: source.emissive ? 0xffffff : 0xd8d8d8,
+        emissive: source.emissive ? 0x777166 : 0x000000,
+      });
+    } else {
+      material = new THREE.MeshBasicMaterial({ ...common, vertexColors: true });
+    }
     material.name = materialKey;
     return material;
   })();
@@ -269,6 +290,7 @@ async function buildMap(buffer, mapData) {
   geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geometry.setAttribute('color', new THREE.BufferAttribute(colours, 3, true));
   geometry.setDrawRange(0, mapData.visibleVertexCount);
+  geometry.computeVertexNormals();
   geometry.computeBoundingSphere();
 
   const materials = await Promise.all(
@@ -298,21 +320,38 @@ async function buildProps(buffer, propsData, mapData) {
   const normals = new Int16Array(buffer, attributes.normal.offset, vertexCount * 3);
   const uvs = new Float32Array(buffer, attributes.uv.offset, vertexCount * 2);
   const indices = new Uint32Array(buffer, attributes.index.offset, indexCount);
-  const propGroups = mapData.props?.groups || [];
+  const propGroups = [
+    ...(mapData.props?.groups || []).map((group) => ({ ...group, skybox: false })),
+    ...(mapData.skybox?.groups || []).map((group) => ({ ...group, skybox: true })),
+  ];
 
-  const requestedMaterials = new Set();
+  const requestedMaterials = new Map();
   for (const group of propGroups) {
     const model = propsData.models[group.model];
     if (!model) continue;
     for (const mesh of model.meshes) {
-      requestedMaterials.add(mesh.materials[String(group.skin)] || mesh.materials['0']);
+      const materialKey = mesh.materials[String(group.skin)] || mesh.materials['0'];
+      requestedMaterials.set(`${group.skybox}:${materialKey}`, [materialKey, group.skybox]);
     }
   }
-  await Promise.all([...requestedMaterials].map((key) => sourceMaterial(key, 'default', true)));
+  await Promise.all(
+    [...requestedMaterials.values()].map(([key, isSkybox]) =>
+      sourceMaterial(key, 'default', true, true, isSkybox ? 'skybox' : 'main'),
+    ),
+  );
 
   propRoot = new THREE.Group();
   propRoot.name = 'TF2 props';
+  skyboxRoot = new THREE.Group();
+  skyboxRoot.name = 'TF2 3D skybox';
   const matrix = new THREE.Matrix4();
+  const skyboxTransform = new THREE.Matrix4();
+  if (mapData.skybox) {
+    const scale = mapData.skybox.scale;
+    const [x, y, z] = mapData.skybox.origin;
+    skyboxTransform.makeScale(scale, scale, scale);
+    skyboxTransform.setPosition(-x * scale, -y * scale, -z * scale);
+  }
   let drawGroups = 0;
 
   for (const group of propGroups) {
@@ -344,20 +383,28 @@ async function buildProps(buffer, propsData, mapData) {
       geometry.computeBoundingSphere();
 
       const materialKey = meshInfo.materials[String(group.skin)] || meshInfo.materials['0'];
-      const material = await sourceMaterial(materialKey, 'default', true);
+      const material = await sourceMaterial(
+        materialKey,
+        'default',
+        true,
+        true,
+        group.skybox ? 'skybox' : 'main',
+      );
       const instances = new THREE.InstancedMesh(geometry, material, instanceCount);
-      instances.name = `${group.model} · skin ${group.skin}`;
+      instances.name = `${group.skybox ? '3D skybox · ' : ''}${group.model} · skin ${group.skin}`;
       for (let index = 0; index < instanceCount; index += 1) {
         matrix.fromArray(group.matrices, index * 16);
+        if (group.skybox) matrix.premultiply(skyboxTransform);
         instances.setMatrixAt(index, matrix);
       }
       instances.instanceMatrix.needsUpdate = true;
       instances.computeBoundingSphere();
-      propRoot.add(instances);
+      (group.skybox ? skyboxRoot : propRoot).add(instances);
       drawGroups += 1;
     }
   }
   scene.add(propRoot);
+  skyScene.add(skyboxRoot);
   return drawGroups;
 }
 
@@ -473,6 +520,15 @@ function animate(now) {
 
   if (ready && pointerLocked) updatePlayer(delta);
   if (ready) updateHud(now);
+  for (const texture of waterTextures) {
+    texture.offset.set(now * 0.000025, Math.sin(now * 0.00045) * 0.025);
+  }
+  // Source draws the 3D skybox first, then clears depth so playable geometry
+  // always covers it. Keeping the two scenes separate prevents skycards from
+  // cutting through distant buildings even when their transformed depth is nearer.
+  renderer.clear();
+  renderer.render(skyScene, camera);
+  renderer.clearDepth();
   renderer.render(scene, camera);
 }
 
@@ -562,7 +618,10 @@ async function initialise() {
     ready = true;
 
     setLoading(1, 'พร้อมเข้าแมพ');
-    menuStatus.textContent = `${metadata.stats.visibleTriangles.toLocaleString()} MAP TRIANGLES · ${metadata.props.instanceCount.toLocaleString()} PROPS · พร้อมเล่น`;
+    const propCount = metadata.props.instanceCount + (metadata.skybox?.instanceCount || 0);
+    menuStatus.textContent =
+      `${metadata.stats.visibleTriangles.toLocaleString()} MAP TRIANGLES · ` +
+      `${propCount.toLocaleString()} PROPS · พร้อมเล่น`;
     console.info(
       `Loaded ${materialLibrary.stats.textures} TF2 textures and ${propDrawGroups} instanced prop draw groups`,
     );
