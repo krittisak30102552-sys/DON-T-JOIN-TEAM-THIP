@@ -54,7 +54,7 @@ export default function App() {
   // poll flying flag for the touch buttons
   useEffect(() => {
     if (phase !== "playing") return;
-    const id = setInterval(() => setFlying(GX().state().flying), 120);
+    const id = setInterval(() => setFlying(GX().state().flying), 200);
     return () => clearInterval(id);
   }, [phase]);
 

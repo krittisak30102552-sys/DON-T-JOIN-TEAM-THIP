@@ -28,7 +28,7 @@ export function HudExtras({ touch }: { touch: boolean }) {
     const id = setInterval(() => {
       setSt(GX().state());
       setDay({ ...getDayInfo() });
-    }, 90);
+    }, 150);
     return () => clearInterval(id);
   }, []);
 

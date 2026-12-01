@@ -140,7 +140,9 @@ export function buildExpansion() {
   };
   const addMesh = (geo: unknown, mat: unknown, opts: { shadow?: boolean; noAO?: boolean; order?: number } = {}) => {
     const m = new T.InstancedMesh(geo, mat, 1);
-    m.frustumCulled = false;
+    // These meshes have valid geometry bounds, so let Three.js skip off-screen
+    // beacons, lift rings, and deck details instead of drawing all of them forever.
+    m.frustumCulled = true;
     m.castShadow = !!opts.shadow;
     m.receiveShadow = !!opts.shadow;
     m.userData.excludeGTAO = !!opts.noAO;

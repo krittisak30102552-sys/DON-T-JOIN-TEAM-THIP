@@ -25,7 +25,14 @@ const PLAYER = {
 const PROP_COLLISION_CELL_SIZE = 8;
 const DOOR_OPEN_DISTANCE = 3.8;
 const DOOR_CLOSE_DISTANCE = 5;
-const GTAO_RESOLUTION_SCALE = 0.5;
+// Balanced defaults: RTX remains enabled, but expensive off-screen buffers no longer
+// run at near-2x device resolution. Coarse-pointer devices get a lower safe cap.
+const COARSE_POINTER = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+const PIXEL_RATIO_CAP = COARSE_POINTER ? 1.2 : 1.5;
+const GTAO_RESOLUTION_SCALE = 0.4;
+const SHADOW_MAP_SIZE = 1536;
+const SHADOW_FOCUS_STEP = 1.5;
+const SHADOW_REFRESH_INTERVAL = 160;
 
 class TF2GTAOPass extends GTAOPass {
   setSize(width, height) {
@@ -63,7 +70,7 @@ const modeLabel = document.querySelector('#mode-state');
 const fpsLabel = document.querySelector('#fps');
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -100,7 +107,7 @@ const shadowFocus = new THREE.Vector3(Number.POSITIVE_INFINITY, 0, 0);
 sun.position.copy(sunOffset);
 sun.target = sunTarget;
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
 sun.shadow.camera.left = -46;
 sun.shadow.camera.right = 46;
 sun.shadow.camera.top = 46;
@@ -117,10 +124,11 @@ skySun.castShadow = false;
 skyScene.add(skySun);
 
 const composer = new EffectComposer(renderer);
-// Two-sample MSAA keeps the post-processing path from losing the clean geometry
-// edges that the direct renderer had before GTAO was introduced.
-composer.renderTarget1.samples = 2;
-composer.renderTarget2.samples = 2;
+// High-DPI desktop keeps 2× MSAA. Touch devices skip multisampled off-screen
+// buffers; their reduced DPR is substantially cheaper and avoids GPU stalls.
+const composerSamples = COARSE_POINTER ? 0 : 2;
+composer.renderTarget1.samples = composerSamples;
+composer.renderTarget2.samples = composerSamples;
 const skyRenderPass = new RenderPass(skyScene, camera);
 const worldRenderPass = new RenderPass(scene, camera);
 worldRenderPass.clear = false;
@@ -143,7 +151,7 @@ gtaoPass.updateGtaoMaterial({
   thickness: 0.48,
   distanceFallOff: 0.96,
   scale: 0.94,
-  samples: 8,
+  samples: 6,
   screenSpaceRadius: false,
 });
 gtaoPass.updatePdMaterial({
@@ -153,7 +161,7 @@ gtaoPass.updatePdMaterial({
   radius: 4,
   radiusExponent: 2,
   rings: 2,
-  samples: 8,
+  samples: 6,
 });
 const bloomPass = new UnrealBloomPass(
   new THREE.Vector2(window.innerWidth, window.innerHeight),
@@ -189,6 +197,9 @@ let jumpQueued = false;
 let lastTime = performance.now();
 let fpsTime = lastTime;
 let fpsFrames = 0;
+let lastHudUpdate = 0;
+let lastShadowRefresh = Number.NEGATIVE_INFINITY;
+let shadowRefreshPending = false;
 
 const keys = new Set();
 const velocity = new THREE.Vector3();
@@ -935,6 +946,17 @@ async function buildProps(buffer, propsData, mapData) {
   return drawGroups;
 }
 
+function queueShadowRefresh() {
+  shadowRefreshPending = true;
+}
+
+function flushShadowRefresh(now) {
+  if (!shadowRefreshPending || now - lastShadowRefresh < SHADOW_REFRESH_INTERVAL) return;
+  renderer.shadowMap.needsUpdate = true;
+  shadowRefreshPending = false;
+  lastShadowRefresh = now;
+}
+
 function updateDoors(delta) {
   doorPlayerPosition.addVectors(playerCapsule.start, playerCapsule.end).multiplyScalar(0.5);
   for (const door of doorStates) {
@@ -966,7 +988,7 @@ function updateDoors(delta) {
       instances.setMatrixAt(door.instance, door.matrix);
       instances.instanceMatrix.needsUpdate = true;
     }
-    renderer.shadowMap.needsUpdate = true;
+    queueShadowRefresh();
   }
 }
 
@@ -1151,7 +1173,10 @@ function updatePlayer(delta) {
     velocity.y -= PLAYER.gravity * delta;
   }
 
-  const steps = Math.max(1, Math.ceil(delta / (1 / 120)));
+  // Walking is safe at a 60 Hz collision step (less than half a capsule radius per
+  // step). Fast flight keeps the original 120 Hz subdivision to prevent tunnelling.
+  const physicsStep = flyMode ? 1 / 120 : 1 / 60;
+  const steps = Math.max(1, Math.ceil(delta / physicsStep - 1e-6));
   const stepDelta = delta / steps;
   for (let step = 0; step < steps; step += 1) {
     playerCapsule.start.addScaledVector(velocity, stepDelta);
@@ -1164,6 +1189,17 @@ function updatePlayer(delta) {
 }
 
 function updateHud(now) {
+  fpsFrames += 1;
+  if (now - fpsTime >= 500) {
+    fpsLabel.textContent = Math.round((fpsFrames * 1000) / (now - fpsTime));
+    fpsFrames = 0;
+    fpsTime = now;
+  }
+
+  // Coordinates and status do not need 60 DOM writes per second. Ten updates per
+  // second stay visually instant while leaving the main thread free for rendering.
+  if (now - lastHudUpdate < 100) return;
+  lastHudUpdate = now;
   const sourceScale = metadata.scale;
   const sourceX = Math.round(camera.position.x / sourceScale);
   const sourceY = Math.round(-camera.position.z / sourceScale);
@@ -1178,30 +1214,22 @@ function updateHud(now) {
     ? rtxMode ? 'FLY + RTX' : 'FLY MODE'
     : rtxMode ? 'RTX MODE' : 'BSP LIVE';
   modeLabel.parentElement.classList.toggle('fly', flyMode);
-
-  fpsFrames += 1;
-  if (now - fpsTime >= 500) {
-    fpsLabel.textContent = Math.round((fpsFrames * 1000) / (now - fpsTime));
-    fpsFrames = 0;
-    fpsTime = now;
-  }
 }
 
 function updateSunShadow() {
-  // Quantising the focus avoids sub-pixel shadow shimmer and limits the expensive
-  // shadow pass to meaningful player movement. The 92 m box follows both walking
-  // and Fly Mode, so nearby railings, rocks and props retain contact shadows.
-  const step = 0.6;
-  const x = Math.round(camera.position.x / step) * step;
-  const y = Math.round(camera.position.y / step) * step;
-  const z = Math.round(camera.position.z / step) * step;
+  // The old 0.6 m focus grid rerendered every shadow caster up to 10–14 times/sec
+  // while running or flying. A 1.5 m grid plus a shared refresh queue keeps the
+  // 92 m local shadow volume responsive without turning movement into GPU spikes.
+  const x = Math.round(camera.position.x / SHADOW_FOCUS_STEP) * SHADOW_FOCUS_STEP;
+  const y = Math.round(camera.position.y / SHADOW_FOCUS_STEP) * SHADOW_FOCUS_STEP;
+  const z = Math.round(camera.position.z / SHADOW_FOCUS_STEP) * SHADOW_FOCUS_STEP;
   if (shadowFocus.x === x && shadowFocus.y === y && shadowFocus.z === z) return;
   shadowFocus.set(x, y, z);
   sunTarget.position.copy(shadowFocus);
   sun.position.copy(shadowFocus).add(sunOffset);
   sunTarget.updateMatrixWorld();
   sun.updateMatrixWorld();
-  renderer.shadowMap.needsUpdate = true;
+  queueShadowRefresh();
 }
 
 function animate(now) {
@@ -1214,6 +1242,7 @@ function animate(now) {
   if (ready) {
     updateDoors(delta);
     updateSunShadow();
+    flushShadowRefresh(now);
     updateHud(now);
   }
   for (const texture of waterTextures) {
@@ -1296,7 +1325,7 @@ document.addEventListener('keyup', (event) => keys.delete(event.code));
 window.addEventListener('resize', () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
-  const pixelRatio = Math.min(window.devicePixelRatio, 1.75);
+  const pixelRatio = Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP);
   renderer.setPixelRatio(pixelRatio);
   renderer.setSize(window.innerWidth, window.innerHeight);
   composer.setPixelRatio(pixelRatio);
@@ -1392,7 +1421,7 @@ window.GX = (() => {
     },
     forceShadow() {
       shadowFocus.x = Number.POSITIVE_INFINITY;
-      renderer.shadowMap.needsUpdate = true;
+      queueShadowRefresh();
     },
     touchMode() {
       return api.touch;

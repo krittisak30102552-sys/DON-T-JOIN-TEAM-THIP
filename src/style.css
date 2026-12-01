@@ -390,3 +390,12 @@ kbd { font: inherit; }
 }
 .touch-mode .hud header { padding-top: 12px; }
 .touch-mode .brand-chip { display: none; }
+
+@media (pointer: coarse) {
+  /* Live backdrop filters over WebGL are disproportionately expensive on mobile
+     GPUs. The translucent fills remain, but controls no longer reblur every frame. */
+  .touch-mode [class*="backdrop-blur"] {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}

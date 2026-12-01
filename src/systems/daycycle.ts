@@ -308,8 +308,11 @@ export function updateDay(dt: number, timeSec: number, advance: boolean) {
   c3(w.sunSky.color, tmp, daylight, dusk);
   for (const h of w.hemis) h.intensity = 0.3 + daylight * 0.6;
 
-  const key = `${Math.round(lx * 60)},${Math.round(ly * 60)},${Math.round(lz * 60)}`;
-  if (key !== lastDirKey && timeSec - lastShadow > 0.6) {
+  // Updating a large directional shadow map for every tiny sun-angle change causes
+  // periodic frame spikes. Roughly 2-second / 2-degree steps are visually smooth
+  // across an eight-minute day and share the engine's throttled shadow queue.
+  const key = `${Math.round(lx * 30)},${Math.round(ly * 30)},${Math.round(lz * 30)}`;
+  if (key !== lastDirKey && timeSec - lastShadow > 2) {
     lastDirKey = key;
     lastShadow = timeSec;
     w.sunOffset.set(lx * 136, ly * 136, lz * 136);

@@ -84,6 +84,7 @@ export function startRuntime() {
   );
 
   let poiAcc = 0;
+  let visualAcc = 0;
   g.onFrame = (dt, e) => {
     if (!ready) return;
     const s = g.state();
@@ -91,9 +92,17 @@ export function startRuntime() {
 
     if (s.playing) applyLift();
 
-    updateDay(dt, timeSec, s.playing);
+    // Sky colours and decorative expansion animation do not need to mutate scene
+    // objects at the display refresh rate. A fixed 30 Hz update halves their CPU
+    // overhead while movement/collision and audio remain frame-accurate.
+    visualAcc += dt;
+    if (visualAcc >= 1 / 30) {
+      updateDay(visualAcc, timeSec, s.playing);
+      const visualDay = getDayInfo();
+      updateExpansion(timeSec, visualDay.night, s.x, s.y, s.z);
+      visualAcc = 0;
+    }
     const day = getDayInfo();
-    updateExpansion(timeSec, day.night, s.x, s.y, s.z);
 
     if (s.playing) {
       poiAcc += dt;
