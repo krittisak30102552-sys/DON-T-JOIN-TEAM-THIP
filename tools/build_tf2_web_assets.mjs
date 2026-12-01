@@ -308,7 +308,12 @@ for (const [modelPath, usedSkins] of [...skinsByModel].sort(([left], [right]) =>
         );
         uvs.push(mesh.uv[index * 2], mesh.uv[index * 2 + 1]);
       }
-      for (const index of mesh.indices) indices.push(index);
+      // Source VTX strips use the opposite front-face winding from Three.js. Keeping
+      // the order verbatim makes nearly every outward surface get culled and exposes
+      // the far interior faces, which looks like a translucent or hollow prop.
+      for (let index = 0; index < mesh.indices.length; index += 3) {
+        indices.push(mesh.indices[index], mesh.indices[index + 2], mesh.indices[index + 1]);
+      }
 
       const materials = {};
       for (const skin of usedSkins) {
