@@ -271,6 +271,8 @@ kbd { font: inherit; }
   box-shadow: 0 0 10px var(--orange);
 }
 .status-chip i { background: #74d49c; box-shadow: 0 0 10px #74d49c; }
+.status-chip.fly { border-color: rgba(240, 116, 62, .55); color: #ffd2b9; }
+.status-chip.fly i { background: var(--orange); box-shadow: 0 0 10px var(--orange); }
 
 .crosshair {
   position: absolute;
