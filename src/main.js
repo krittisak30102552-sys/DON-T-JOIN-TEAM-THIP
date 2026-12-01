@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-source-atlas-final';
+const DATA_VERSION = '2026-12-01-clean-barrel-textures';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -239,7 +239,7 @@ async function loadSourceTexture(filename) {
   if (!textureCache.has(filename)) {
     textureCache.set(
       filename,
-      textureLoader.loadAsync(`${TF2_URL}/${filename}`).then((texture) => {
+      textureLoader.loadAsync(`${TF2_URL}/${filename}?v=${DATA_VERSION}`).then((texture) => {
         texture.wrapS = THREE.RepeatWrapping;
         texture.wrapT = THREE.RepeatWrapping;
         // The converted WebP rows and Source model UVs both use a top-left origin.

@@ -246,6 +246,30 @@ function hashName(value) {
   return crypto.createHash('sha1').update(value).digest('hex').slice(0, 16);
 }
 
+async function cleanOilDrumAtlas(image) {
+  // The original oil-drum atlas stores two circular end caps above the rectangular
+  // body panel. Browser/image row conventions have varied across loaders and can put
+  // those circles on the side wall. Build a vertically symmetric atlas exclusively
+  // from the genuine TF2 body paint so either upload orientation stays hole-free.
+  const top = Math.round(image.height * 0.36);
+  const cropWidth = Math.round(image.width * 0.78);
+  const halfHeight = Math.ceil(image.height / 2);
+  const half = await sharp(image.rgba, {
+    raw: { width: image.width, height: image.height, channels: 4 },
+  })
+    .extract({ left: 0, top, width: cropWidth, height: image.height - top })
+    .resize(image.width, halfHeight, { fit: 'fill' })
+    .raw()
+    .toBuffer();
+  const rgba = Buffer.alloc(image.width * image.height * 4);
+  const stride = image.width * 4;
+  for (let y = 0; y < image.height; y += 1) {
+    const sourceY = y < halfHeight ? y : image.height - 1 - y;
+    half.copy(rgba, y * stride, sourceY * stride, (sourceY + 1) * stride);
+  }
+  return { ...image, rgba };
+}
+
 const mapMetadata = JSON.parse(fs.readFileSync(MAP_METADATA, 'utf8'));
 const propGroups = [
   ...(mapMetadata.props?.groups || []),
@@ -351,7 +375,10 @@ for (const [materialPath, material] of [...usedMaterials].sort(([left], [right])
       textureOutput = textureOutputs.get(material.texture);
     } else {
       try {
-        const image = decodeVTF(readArrayBuffer(vtfFiles.get(material.texture)));
+        let image = decodeVTF(readArrayBuffer(vtfFiles.get(material.texture)));
+        if (/materials\/models\/props_2fort\/oildrum\d+\.vmt$/.test(materialPath)) {
+          image = await cleanOilDrumAtlas(image);
+        }
         const filename = `textures/${hashName(material.texture)}.webp`;
         const destination = path.join(OUTPUT, filename);
         const resize = image.width > 512 || image.height > 512
