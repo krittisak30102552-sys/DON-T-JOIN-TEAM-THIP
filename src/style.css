@@ -350,3 +350,43 @@ kbd { font: inherit; }
   .movement-panel { min-width: 85px; }
   .fps-panel { display: none; }
 }
+
+/* Explorer edition menu and day/night overlays. */
+.hero-card .menu-actions {
+  display: flex;
+  gap: 10px;
+  width: min(340px, 100%);
+  margin-top: 10px;
+}
+.hero-card .menu-actions button {
+  flex: 1;
+  padding: 12px 14px;
+  border: 1px solid rgba(255,255,255,.22);
+  color: var(--paper);
+  background: rgba(255,255,255,.07);
+  cursor: pointer;
+  font: 600 .72rem/1 "Chakra Petch", "Inter", sans-serif;
+  letter-spacing: .12em;
+  transition: background .18s ease, border-color .18s ease;
+}
+.hero-card .menu-actions button:hover {
+  border-color: var(--orange);
+  background: rgba(240,116,62,.19);
+}
+.tint {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background: transparent;
+  mix-blend-mode: multiply;
+}
+.control-card {
+  max-height: 92vh;
+  overflow: auto;
+}
+@media (max-height: 520px) {
+  .touch-mode .hud footer { display: none; }
+}
+.touch-mode .hud header { padding-top: 12px; }
+.touch-mode .brand-chip { display: none; }

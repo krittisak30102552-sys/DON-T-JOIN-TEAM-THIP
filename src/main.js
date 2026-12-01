@@ -10,7 +10,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-rtx-style-post-fx';
+const DATA_VERSION = '2026-12-01-explorer-ao-fix';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -86,8 +86,13 @@ const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerH
 camera.rotation.order = 'YXZ';
 // BSP lightmaps and per-prop ambient cubes provide the scene lighting. These soft
 // global lights are retained only for the water shader, not for ordinary props.
-scene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9));
-skyScene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9));
+// Keep references so the imported day/night system can tune both scenes together.
+const hemisphereLights = [
+  new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9),
+  new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9),
+];
+scene.add(hemisphereLights[0]);
+skyScene.add(hemisphereLights[1]);
 const sun = new THREE.DirectionalLight(0xffe5bd, 0.65);
 const sunTarget = new THREE.Object3D();
 const sunOffset = new THREE.Vector3(-70, 110, 35);
@@ -127,21 +132,25 @@ const gtaoPass = new TF2GTAOPass(
   Math.round(window.innerHeight * GTAO_RESOLUTION_SCALE),
 );
 gtaoPass.output = GTAOPass.OUTPUT.Default;
-gtaoPass.blendIntensity = 0.78;
+// Keep contact occlusion local and subtle. The previous 1.1 m / 1.4 m kernel
+// treated gaps between segmented TF2 props as deep cavities, producing black
+// outlines around pipe elbows. A tighter kernel plus depth/normal-aware denoise
+// preserves grounding without smearing AO across silhouette discontinuities.
+gtaoPass.blendIntensity = 0.5;
 gtaoPass.updateGtaoMaterial({
-  radius: 1.1,
-  distanceExponent: 1.25,
-  thickness: 1.4,
-  distanceFallOff: 0.82,
-  scale: 1.12,
+  radius: 0.62,
+  distanceExponent: 1.35,
+  thickness: 0.48,
+  distanceFallOff: 0.96,
+  scale: 0.94,
   samples: 8,
   screenSpaceRadius: false,
 });
 gtaoPass.updatePdMaterial({
-  lumaPhi: 8,
-  depthPhi: 2,
-  normalPhi: 3,
-  radius: 6,
+  lumaPhi: 6,
+  depthPhi: 0.4,
+  normalPhi: 8,
+  radius: 4,
   radiusExponent: 2,
   rings: 2,
   samples: 8,
@@ -885,12 +894,23 @@ async function buildProps(buffer, propsData, mapData) {
       instances.name = `${group.skybox ? '3D skybox · ' : ''}${group.model} · skin ${group.skin}`;
       instances.castShadow =
         !group.skybox && !material.transparent && !isVisualOnlyProp(group.model);
-      instances.receiveShadow = !group.skybox && material.isMeshLambertMaterial;
+      // Double-sided prop shells still cast onto the world, but do not sample their
+      // own shadow map: backfaces otherwise self-shadow through thin/segmented pipe
+      // geometry and turn model joints into black cracks.
+      instances.receiveShadow =
+        !group.skybox &&
+        material.isMeshLambertMaterial &&
+        material.side !== THREE.DoubleSide;
       // Transparent cards become opaque rectangles under GTAO's normal override.
-      // Excluding them preserves foliage, glass, beams and waterfalls while solid
-      // props still create the contact occlusion that grounds them in the scene.
+      // Double-sided Source props are excluded too: the override cannot reproduce
+      // their per-material side mode, which exposed backfaces and drew dark rings at
+      // the segmented factory-pipe joints. Directional shadows still ground them.
       instances.userData.excludeGTAO =
-        group.skybox || material.transparent || material.alphaTest > 0 || isVisualOnlyProp(group.model);
+        group.skybox ||
+        material.transparent ||
+        material.alphaTest > 0 ||
+        material.side === THREE.DoubleSide ||
+        isVisualOnlyProp(group.model);
       for (let index = 0; index < instanceCount; index += 1) {
         matrix.fromArray(group.matrices, index * 16);
         if (group.skybox) matrix.premultiply(skyboxTransform);
@@ -1084,13 +1104,17 @@ function resolveCollisions() {
 }
 
 function updatePlayer(delta) {
-  const forwardAmount = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
-  const rightAmount = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
-  const running = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  let forwardAmount = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
+  let rightAmount = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+  let running = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  const physicalShift = running;
+  const controls = window.GX;
+  forwardAmount = THREE.MathUtils.clamp(forwardAmount + (controls?.move.y || 0), -1, 1);
+  rightAmount = THREE.MathUtils.clamp(rightAmount + (controls?.move.x || 0), -1, 1);
 
   if (flyMode) {
-    const verticalAmount = (keys.has('Space') ? 1 : 0) -
-      (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0);
+    const verticalAmount = ((keys.has('Space') || controls?.hold.up) ? 1 : 0) -
+      ((physicalShift || controls?.hold.down) ? 1 : 0);
     const input = tempVector.set(0, 0, 0);
     const forward = tempVector2.set(0, 0, -1).applyEuler(camera.rotation);
     const right = tempVector3.set(1, 0, 0).applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw);
@@ -1099,12 +1123,14 @@ function updatePlayer(delta) {
     input.y += verticalAmount;
     if (input.lengthSq() > 1) input.normalize();
 
-    const targetSpeed = running ? PLAYER.flyBoostSpeed : PLAYER.flySpeed;
+    const boosting = keys.has('KeyV') || controls?.hold.boost;
+    const targetSpeed = boosting ? PLAYER.flyBoostSpeed : PLAYER.flySpeed;
     const blend = 1 - Math.exp(-8 * delta);
     velocity.lerp(input.multiplyScalar(targetSpeed), blend);
     jumpQueued = false;
     onGround = false;
   } else {
+    running = running || controls?.hold.run;
     const input = tempVector.set(rightAmount, 0, -forwardAmount);
     if (input.lengthSq() > 1) input.normalize();
     input.applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw);
@@ -1183,6 +1209,7 @@ function animate(now) {
   const delta = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
 
+  window.GX?.frame(delta, now);
   if (ready && pointerLocked) updatePlayer(delta);
   if (ready) {
     updateDoors(delta);
@@ -1208,7 +1235,11 @@ function animate(now) {
 function requestGamePointer() {
   if (!ready) return;
   hasEntered = true;
-  canvas.requestPointerLock();
+  if (window.GX?.touchMode()) {
+    window.GX.enterTouch();
+  } else {
+    canvas.requestPointerLock();
+  }
 }
 
 enterButton.addEventListener('click', requestGamePointer);
@@ -1223,16 +1254,19 @@ document.addEventListener('pointerlockchange', () => {
     menu.classList.add('hidden');
     toast.classList.remove('show');
     hud.classList.remove('hidden');
+    window.dispatchEvent(new Event('gx-resume'));
   } else if (hasEntered) {
     keys.clear();
     toast.classList.add('show');
+    window.dispatchEvent(new Event('gx-pause'));
   }
 });
 
 document.addEventListener('mousemove', (event) => {
   if (!pointerLocked) return;
-  yaw -= event.movementX * 0.0019;
-  pitch -= event.movementY * 0.0019;
+  const sensitivity = window.GX?.sens || 1;
+  yaw -= event.movementX * 0.0019 * sensitivity;
+  pitch -= event.movementY * 0.0019 * sensitivity;
   pitch = THREE.MathUtils.clamp(pitch, -Math.PI * 0.49, Math.PI * 0.49);
 });
 
@@ -1244,17 +1278,17 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
   }
   keys.add(event.code);
-  if (event.code === 'KeyF' && !event.repeat && ready) {
+  if (event.code === 'KeyF' && !event.repeat && ready && pointerLocked) {
     flyMode = !flyMode;
     velocity.set(0, 0, 0);
     jumpQueued = false;
     onGround = false;
   }
-  if (event.code === 'KeyG' && !event.repeat && ready) {
+  if (event.code === 'KeyG' && !event.repeat && ready && pointerLocked) {
     rtxMode = !rtxMode;
   }
-  if (event.code === 'Space' && !event.repeat && !flyMode) jumpQueued = true;
-  if (event.code === 'KeyR' && ready) resetPlayer();
+  if (event.code === 'Space' && !event.repeat && !flyMode && pointerLocked) jumpQueued = true;
+  if (event.code === 'KeyR' && ready && pointerLocked) resetPlayer();
 });
 
 document.addEventListener('keyup', (event) => keys.delete(event.code));
@@ -1304,6 +1338,7 @@ async function initialise() {
     spawn.fromArray(metadata.spawn.position);
     resetPlayer();
     ready = true;
+    window.dispatchEvent(new Event('gx-ready'));
 
     setLoading(1, 'พร้อมเข้าแมพ');
     const propCount = metadata.props.instanceCount + (metadata.skybox?.instanceCount || 0);
@@ -1325,6 +1360,146 @@ async function initialise() {
     menuStatus.textContent = error.message;
   }
 }
+
+// Stable bridge used by the explorer UI/systems imported from the user-provided
+// add-flight-and-ui-systems package. The rendering and collision implementation
+// remains in this source module instead of committing the package's minified engine.
+window.GX = (() => {
+  const emit = (name) => window.dispatchEvent(new Event(name));
+  const api = {
+    hold: { up: false, down: false, run: false, boost: false },
+    move: { x: 0, y: 0 },
+    sens: 1,
+    touch: false,
+    THREE,
+    world: {
+      scene,
+      sky: skyScene,
+      camera,
+      renderer,
+      sun,
+      sunTarget,
+      sunOffset,
+      sunPos: shadowFocus,
+      sunSky: skySun,
+      bloom: bloomPass,
+      hemis: hemisphereLights,
+    },
+    Rf: PLAYER,
+    addCollider(geometry, bounds) {
+      geometry.boundsTree = new MeshBVH(geometry, { maxLeafTris: 12, indirect: true });
+      addPropCollisionRecord({ geometry, localBounds: bounds }, new THREE.Matrix4());
+    },
+    forceShadow() {
+      shadowFocus.x = Number.POSITIVE_INFINITY;
+      renderer.shadowMap.needsUpdate = true;
+    },
+    touchMode() {
+      return api.touch;
+    },
+    enterTouch() {
+      pointerLocked = true;
+      menu.classList.add('hidden');
+      toast.classList.remove('show');
+      hud.classList.remove('hidden');
+      emit('gx-resume');
+    },
+    resume() {
+      requestGamePointer();
+    },
+    pause() {
+      if (!pointerLocked) {
+        emit('gx-pause');
+        return;
+      }
+      if (api.touch) {
+        pointerLocked = false;
+        keys.clear();
+        api.clearInput();
+        emit('gx-pause');
+      } else {
+        document.exitPointerLock();
+      }
+    },
+    toMenu() {
+      hasEntered = false;
+      pointerLocked = false;
+      keys.clear();
+      api.clearInput();
+      if (document.pointerLockElement) document.exitPointerLock();
+      hud.classList.add('hidden');
+      menu.classList.remove('hidden');
+      emit('gx-menu');
+    },
+    clearInput() {
+      api.hold.up = false;
+      api.hold.down = false;
+      api.hold.run = false;
+      api.hold.boost = false;
+      api.move.x = 0;
+      api.move.y = 0;
+    },
+    respawn() {
+      resetPlayer();
+    },
+    setFlying(value) {
+      const next = Boolean(value);
+      if (flyMode === next) return;
+      flyMode = next;
+      velocity.set(0, 0, 0);
+      jumpQueued = false;
+      onGround = false;
+    },
+    toggleRtx() {
+      rtxMode = !rtxMode;
+    },
+    setFov(value) {
+      camera.fov = value;
+      camera.updateProjectionMatrix();
+    },
+    look(dx, dy) {
+      yaw -= dx;
+      pitch -= dy;
+      pitch = THREE.MathUtils.clamp(pitch, -Math.PI * 0.49, Math.PI * 0.49);
+    },
+    teleport(x, y, z, nextYaw) {
+      velocity.set(0, 0, 0);
+      onGround = false;
+      setPlayerFromFeet(new THREE.Vector3(x, y, z));
+      if (typeof nextYaw === 'number') yaw = nextYaw;
+      syncCamera();
+      api.forceShadow();
+    },
+    addVelocityY(value) {
+      velocity.y = Math.max(velocity.y, value);
+    },
+    state() {
+      return {
+        ready,
+        playing: pointerLocked,
+        active: hasEntered,
+        flying: flyMode,
+        grounded: onGround,
+        rtx: rtxMode,
+        x: camera.position.x,
+        y: playerCapsule.start.y - PLAYER.radius,
+        z: camera.position.z,
+        eyeY: camera.position.y,
+        vx: velocity.x,
+        vy: velocity.y,
+        vz: velocity.z,
+        yaw,
+        pitch,
+        spawn: metadata ? metadata.spawn : null,
+      };
+    },
+    frame(delta, now) {
+      api.onFrame?.(delta, now);
+    },
+    onFrame: undefined,
+  };
+  return api;
+})();
 
 requestAnimationFrame(animate);
 initialise();

@@ -2,16 +2,27 @@
 <html lang="th">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
     <meta name="theme-color" content="#10181b" />
     <meta
       name="description"
-      content="เว็บเกม 3D สำหรับสำรวจแมพ Source BSP cp_gorge_reborn_rc3c"
+      content="Gorge Reborn Explorer — เว็บเกม 3D สำรวจแมพ Source BSP พร้อมระบบบิน กลางวัน-กลางคืน เสียงบรรยากาศ และจุดสำรวจ"
     />
-    <title>Gorge Reborn — BSP Field Test</title>
+    <title>Gorge Reborn Explorer — ระบบบิน · กลางวัน · จุดสำรวจ</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Thai:wght@400;500;600;700&display=swap"
+    />
   </head>
   <body>
     <canvas id="game" aria-label="Gorge Reborn 3D game"></canvas>
+
+    <div id="tint" class="tint" aria-hidden="true"></div>
 
     <div id="loading" class="loading-screen">
       <div class="loading-mark" aria-hidden="true">
@@ -28,17 +39,21 @@
 
     <main id="menu" class="menu hidden">
       <section class="hero-card">
-        <div class="map-index">MAP // 01</div>
+        <div class="map-index">MAP // 01 · EXPLORER EDITION</div>
         <p class="eyebrow">BSP VERSION 20 · WEB BUILD</p>
         <h1>GORGE<br /><em>REBORN</em></h1>
         <p class="lede">
           แมพ Source ของจริง พร้อมเท็กซ์เจอร์และพร็อพจาก TF2<br />
-          สำรวจ Gorge Reborn ฉบับเล่นได้บนเว็บแบบเต็มฉาก
+          เพิ่มระบบบิน กลางวัน–กลางคืน เสียงบรรยากาศ และจุดสำรวจ พร้อมพื้นที่ขยายใหม่บนฟ้า
         </p>
         <button id="enter-button" type="button">
-          <span>เข้าแมพ</span>
+          <span>เริ่มเกม</span>
           <kbd>CLICK</kbd>
         </button>
+        <div class="menu-actions">
+          <button id="menu-settings" type="button">⚙ ตั้งค่า</button>
+          <button id="menu-controls" type="button">⌨ วิธีเล่น</button>
+        </div>
         <p id="menu-status" class="menu-status">พร้อมเล่น</p>
       </section>
 
@@ -47,12 +62,14 @@
         <div><kbd>W A S D</kbd><span>เดิน</span></div>
         <div><kbd>MOUSE</kbd><span>มอง</span></div>
         <div><kbd>SPACE</kbd><span>กระโดด / บินขึ้น</span></div>
-        <div><kbd>SHIFT</kbd><span>วิ่ง / เร่งบิน</span></div>
+        <div><kbd>SHIFT</kbd><span>วิ่ง / บินลง</span></div>
         <div><kbd>F</kbd><span>เปิด–ปิดโหมดบิน</span></div>
+        <div><kbd>Q / E · WHEEL</kbd><span>ปรับความเร็วบิน</span></div>
+        <div><kbd>V</kbd><span>เร่งบิน (ค้าง)</span></div>
+        <div><kbd>M</kbd><span>จุดสำรวจ / เทเลพอร์ต</span></div>
         <div><kbd>G</kbd><span>เปิด–ปิด RTX FX</span></div>
-        <div><kbd>CTRL</kbd><span>บินลง</span></div>
         <div><kbd>R</kbd><span>เกิดใหม่</span></div>
-        <small>กด ESC เพื่อพักเกม</small>
+        <small>กด ESC เพื่อหยุดเกม / เปิดเมนู</small>
       </aside>
     </main>
 
@@ -78,6 +95,7 @@
     <div id="toast" class="toast">คลิกบนจอเพื่อเล่นต่อ</div>
     <div class="vignette" aria-hidden="true"></div>
 
-    <script type="module" src="/src/main.js"></script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

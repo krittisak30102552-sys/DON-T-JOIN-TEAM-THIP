@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+/* range slider styling */
+.gx-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 22px;
+  background: transparent;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+.gx-range::-webkit-slider-runnable-track {
+  height: 4px;
+  background: linear-gradient(90deg, #f0743e var(--pct), rgba(255, 255, 255, 0.18) var(--pct));
+}
+.gx-range::-moz-range-track {
+  height: 4px;
+  background: linear-gradient(90deg, #f0743e var(--pct), rgba(255, 255, 255, 0.18) var(--pct));
+}
+.gx-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  background: #f5f0e7;
+  border: 2px solid #f0743e;
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+.gx-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  background: #f5f0e7;
+  border: 2px solid #f0743e;
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+
+@keyframes gx-pop {
+  0% { opacity: 0; transform: translate(-50%, -14px) scale(0.96); }
+  12% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  85% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -10px) scale(0.98); }
+}
+.gx-pop { animation: gx-pop 4.2s ease both; }
+
+@keyframes gx-fade { from { opacity: 0; } to { opacity: 1; } }
+.gx-fade { animation: gx-fade 0.2s ease both; }
+
+.gx-scroll::-webkit-scrollbar { width: 8px; }
+.gx-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); }
+.gx-scroll::-webkit-scrollbar-track { background: transparent; }
