@@ -16,6 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import bsp_tool
+from bsp_tool.valve import decompress as valve_decompress
 
 SOURCE_UNIT_METRES = 0.0254
 
@@ -26,6 +27,15 @@ def source_to_web(position, offset=(0.0, 0.0, 0.0)):
     y = float(position.y) + offset[1]
     z = float(position.z) + offset[2]
     return (x * SOURCE_UNIT_METRES, z * SOURCE_UNIT_METRES, -y * SOURCE_UNIT_METRES)
+
+
+def material_path(name: str) -> str:
+    value = name.replace("\\", "/").strip().lower()
+    if value.startswith("materials/"):
+        value = value[len("materials/") :]
+    if value.endswith(".vmt"):
+        value = value[:-4]
+    return f"materials/{value}.vmt"
 
 
 def material_category(name: str) -> str:
@@ -129,7 +139,7 @@ def add_model_faces(bsp, model_index, visible, collision, lighting, offset=(0.0,
             if face.displacement_info != -1
             else bsp.face_mesh(face_index)
         )
-        target = visible[category] if policy == "visible" else collision
+        target = visible[(category, material_path(texture_name))] if policy == "visible" else collision
 
         for polygon in mesh.polygons:
             vertices = polygon.vertices
@@ -145,6 +155,109 @@ def add_model_faces(bsp, model_index, visible, collision, lighting, offset=(0.0,
                         lighting,
                     )
                     target.append((position, (float(vertex.uv0.x), float(vertex.uv0.y)), colour))
+
+
+def source_prop_matrix(origin, pitch: float, yaw: float, roll: float):
+    """Source QAngle matrix transformed into Three.js Y-up coordinates."""
+    pitch, yaw, roll = map(math.radians, (pitch, yaw, roll))
+    sp, cp = math.sin(pitch), math.cos(pitch)
+    sy, cy = math.sin(yaw), math.cos(yaw)
+    sr, cr = math.sin(roll), math.cos(roll)
+
+    # Source AngleMatrix: columns are forward, left and up.
+    source_rotation = [
+        [cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy],
+        [cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy],
+        [-sp, sr * cp, cr * cp],
+    ]
+    basis = [[1, 0, 0], [0, 0, 1], [0, -1, 0]]
+    basis_inverse = [[basis[column][row] for column in range(3)] for row in range(3)]
+
+    def multiply(left, right):
+        return [
+            [sum(left[row][k] * right[k][column] for k in range(3)) for column in range(3)]
+            for row in range(3)
+        ]
+
+    rotation = multiply(multiply(basis, source_rotation), basis_inverse)
+    position = (
+        float(origin[0]) * SOURCE_UNIT_METRES,
+        float(origin[2]) * SOURCE_UNIT_METRES,
+        -float(origin[1]) * SOURCE_UNIT_METRES,
+    )
+    # Matrix4.fromArray() expects column-major values.
+    values = [
+        rotation[0][0], rotation[1][0], rotation[2][0], 0,
+        rotation[0][1], rotation[1][1], rotation[2][1], 0,
+        rotation[0][2], rotation[1][2], rotation[2][2], 0,
+        position[0], position[1], position[2], 1,
+    ]
+    return [round(value, 6) for value in values]
+
+
+def static_prop_data(source: Path, bsp):
+    data = source.read_bytes()
+    game_offset, game_length = struct.unpack_from("<ii", data, 8 + 35 * 16)
+    game_lump = data[game_offset : game_offset + game_length]
+    if len(game_lump) < 4:
+        return [], []
+
+    count = struct.unpack_from("<I", game_lump, 0)[0]
+    for index in range(count):
+        header = 4 + index * 16
+        lump_id, _flags, version, absolute_offset, length = struct.unpack_from(
+            "<IHHii", game_lump, header
+        )
+        name = struct.pack("<I", lump_id)[::-1].decode("ascii", "ignore")
+        if name != "sprp" or length <= 0:
+            continue
+        raw = data[absolute_offset : absolute_offset + length]
+        if raw.startswith(b"LZMA"):
+            raw = valve_decompress(raw)
+        lump_class = bsp.branch.GAME_LUMP_CLASSES["sprp"][version]
+        sprp = lump_class.from_bytes(raw)
+        instances = []
+        for prop in sprp.props:
+            # bsp_tool maps raw pitch/yaw/roll floats to y/z/x.
+            pitch = float(prop.angles.y)
+            yaw = float(prop.angles.z)
+            roll = float(prop.angles.x)
+            instances.append(
+                (
+                    sprp.model_names[prop.name_index].replace("\\", "/").lower(),
+                    int(prop.skin),
+                    source_prop_matrix(prop.origin, pitch, yaw, roll),
+                )
+            )
+        return [name.replace("\\", "/").lower() for name in sprp.model_names], instances
+    return [], []
+
+
+def prop_groups(source: Path, bsp):
+    _models, instances = static_prop_data(source, bsp)
+
+    # Dynamic/physics props are still displayed in their compiled start position.
+    for entity in bsp.ENTITIES:
+        model = entity.get("model", "").replace("\\", "/").lower()
+        if not model.endswith(".mdl"):
+            continue
+        try:
+            origin = tuple(float(value) for value in entity.get("origin", "0 0 0").split())
+            angles = tuple(float(value) for value in entity.get("angles", "0 0 0").split())
+            if len(origin) != 3 or len(angles) != 3:
+                continue
+            skin = int(entity.get("skin", "0"))
+        except (TypeError, ValueError):
+            continue
+        instances.append((model, skin, source_prop_matrix(origin, *angles)))
+
+    grouped = defaultdict(list)
+    for model, skin, matrix in instances:
+        grouped[(model, skin)].extend(matrix)
+    return [
+        {"model": model, "skin": skin, "matrices": matrices}
+        for (model, skin), matrices in sorted(grouped.items())
+    ], len(instances)
 
 
 def export_map(source: Path, output_dir: Path):
@@ -189,17 +302,23 @@ def export_map(source: Path, output_dir: Path):
         "glass",
         "water",
     ]
+    category_rank = {category: index for index, category in enumerate(category_order)}
     ordered = []
     groups = []
-    for category in category_order:
-        vertices = visible.get(category, [])
-        if not vertices:
-            continue
-        groups.append({"start": len(ordered), "count": len(vertices), "material": category})
-        ordered.extend(vertices)
-    for category in sorted(set(visible) - set(category_order)):
-        vertices = visible[category]
-        groups.append({"start": len(ordered), "count": len(vertices), "material": category})
+    material_keys = sorted(
+        visible,
+        key=lambda key: (category_rank.get(key[0], len(category_rank)), key[1]),
+    )
+    for category, source_material in material_keys:
+        vertices = visible[(category, source_material)]
+        groups.append(
+            {
+                "start": len(ordered),
+                "count": len(vertices),
+                "material": source_material,
+                "category": category,
+            }
+        )
         ordered.extend(vertices)
 
     visible_count = len(ordered)
@@ -239,6 +358,7 @@ def export_map(source: Path, output_dir: Path):
         "min": [min(bounds_points[0][i], bounds_points[1][i]) for i in range(3)],
         "max": [max(bounds_points[0][i], bounds_points[1][i]) for i in range(3)],
     }
+    props, prop_count = prop_groups(source, bsp)
 
     metadata = {
         "format": "bsp-web-triangles",
@@ -263,6 +383,7 @@ def export_map(source: Path, output_dir: Path):
             },
         },
         "groups": groups,
+        "props": {"groups": props, "instanceCount": prop_count},
         "spawn": {"position": list(spawn), "yaw": math.radians(angles[1] - 90.0)},
         "bounds": bounds,
         "stats": {
@@ -272,7 +393,7 @@ def export_map(source: Path, output_dir: Path):
             "entities": len(bsp.ENTITIES),
         },
     }
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    metadata_path.write_text(json.dumps(metadata, separators=(",", ":")), encoding="utf-8")
     print(f"Exported {metadata['stats']['visibleTriangles']:,} visible triangles")
     print(f"Added {metadata['stats']['triangles'] - metadata['stats']['visibleTriangles']:,} collision-only triangles")
     print(f"Wrote {binary_path} ({len(binary) / 1024 / 1024:.2f} MiB)")

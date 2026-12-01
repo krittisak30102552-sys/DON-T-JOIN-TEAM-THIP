@@ -6,11 +6,12 @@
 
 - แปลง Valve BSP v20 เป็น geometry ที่เบราว์เซอร์โหลดได้
 - geometry จาก brush และ displacement ของแมพจริง
-- แสงจาก lightmap ใน BSP และ procedural materials สำหรับ texture ที่ไม่มีในไฟล์แมพ
+- แสงจาก lightmap ใน BSP พร้อม texture จริงจาก TF2 จำนวน 212 ภาพ
+- โมเดลตกแต่ง 219 แบบ วางแบบ instancing รวม 2,237 ชิ้นตามตำแหน่งใน BSP
 - ระบบเดิน วิ่ง กระโดด มองด้วยเมาส์ และ collision ด้วย BVH
 - HUD, loading screen, pause และ respawn
 
-> ไฟล์ BSP มี geometry และไฟล์ custom บางส่วน แต่ไม่ได้รวม stock assets ของ Team Fortress 2 ทั้งหมด จึงใช้ procedural materials แทน texture/prop ของเกมต้นฉบับที่ไม่ได้ถูก pack มาในแมพ
+> Team Fortress 2 และ assets ที่เกี่ยวข้องเป็นทรัพย์สินของ Valve Corporation โปรเจกต์แฟนเมดนี้ไม่ได้เกี่ยวข้องหรือได้รับการรับรองจาก Valve ผู้พัฒนาที่สร้าง assets ใหม่ต้องมี Team Fortress 2 ในบัญชีของตนเอง
 
 ## เริ่มเล่น
 
@@ -68,3 +69,12 @@ extract_tf2_assets.bat "D:\SteamLibrary\steamapps\common\Team Fortress 2\tf"
 ```
 
 ตัว extractor ไม่แก้ไขไฟล์เกม โดยจะอ่าน `tf2_textures_dir.vpk`, `tf2_misc_dir.vpk` และ numbered chunks ที่เกี่ยวข้องเท่านั้น
+
+หลังแตก ZIP ไว้เป็นโฟลเดอร์ `tf2_assets_for_gorge/` สามารถสร้าง web assets ใหม่ได้ด้วย:
+
+```bash
+npm run export:map
+npm run build:assets
+```
+
+คำสั่งนี้แปลง VTF เป็น WebP ขนาดเหมาะกับเว็บ แปลง MDL/VVD/VTX เป็น geometry stream และสร้าง material manifests ใน `public/tf2/` โดย raw assets จะถูก `.gitignore` ไว้

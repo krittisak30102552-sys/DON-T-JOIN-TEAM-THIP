@@ -4,6 +4,7 @@ import { MeshBVH } from 'three-mesh-bvh';
 import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
+const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -43,10 +44,16 @@ scene.fog = new THREE.FogExp2(0x708c94, 0.0055);
 const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.035, 650);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
+scene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 1.75));
+const sun = new THREE.DirectionalLight(0xffe5bd, 1.35);
+sun.position.set(-70, 110, 35);
+scene.add(sun);
 
 let metadata;
+let materialLibrary;
 let mapMesh;
 let collisionGeometry;
+let propRoot;
 let ready = false;
 let hasEntered = false;
 let pointerLocked = false;
@@ -71,6 +78,9 @@ const tempVector2 = new THREE.Vector3();
 const tempVector3 = new THREE.Vector3();
 const trianglePoint = new THREE.Vector3();
 const capsulePoint = new THREE.Vector3();
+const textureLoader = new THREE.TextureLoader();
+const textureCache = new Map();
+const materialCache = new Map();
 
 function setLoading(progress, message) {
   const amount = Math.max(0, Math.min(1, progress));
@@ -198,26 +208,57 @@ function makeTexture(category, maxAnisotropy) {
   return texture;
 }
 
-function makeMaterials(categories) {
-  const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
-  return categories.map((category) => {
-    const transparent = category === 'glass' || category === 'water';
-    const material = new THREE.MeshBasicMaterial({
-      map: makeTexture(category, maxAnisotropy),
-      vertexColors: true,
-      side: THREE.DoubleSide,
-      fog: true,
-      transparent,
-      opacity: category === 'glass' ? 0.55 : category === 'water' ? 0.78 : 1,
-      depthWrite: !transparent,
-      alphaTest: category === 'glass' ? 0.03 : 0,
-    });
-    material.name = category;
-    return material;
-  });
+async function loadSourceTexture(filename) {
+  if (!filename) return null;
+  if (!textureCache.has(filename)) {
+    textureCache.set(
+      filename,
+      textureLoader.loadAsync(`${TF2_URL}/${filename}`).then((texture) => {
+        texture.wrapS = THREE.RepeatWrapping;
+        texture.wrapT = THREE.RepeatWrapping;
+        texture.colorSpace = THREE.SRGBColorSpace;
+        texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+        return texture;
+      }),
+    );
+  }
+  return textureCache.get(filename);
 }
 
-function buildMap(buffer, mapData) {
+async function sourceMaterial(materialKey, category = 'default', lit = false) {
+  const cacheKey = `${lit ? 'prop' : 'world'}:${materialKey}`;
+  if (materialCache.has(cacheKey)) return materialCache.get(cacheKey);
+
+  const promise = (async () => {
+    const source = materialLibrary?.materials?.[materialKey] || {};
+    const sourceCategory = source.category || category || 'default';
+    const transparent = source.transparent || sourceCategory === 'glass' || sourceCategory === 'water';
+    const map = (await loadSourceTexture(source.texture)) ||
+      makeTexture(sourceCategory, renderer.capabilities.getMaxAnisotropy());
+    const common = {
+      map,
+      side: !lit || source.doubleSide || transparent ? THREE.DoubleSide : THREE.FrontSide,
+      fog: true,
+      transparent,
+      opacity: sourceCategory === 'glass' && !source.texture ? 0.58 : 1,
+      depthWrite: !transparent,
+      alphaTest: source.alphaTest ? 0.42 : 0,
+    };
+    const material = lit
+      ? new THREE.MeshLambertMaterial({
+          ...common,
+          color: source.emissive ? 0xffffff : 0xd8d8d8,
+          emissive: source.emissive ? 0x777166 : 0x000000,
+        })
+      : new THREE.MeshBasicMaterial({ ...common, vertexColors: true });
+    material.name = materialKey;
+    return material;
+  })();
+  materialCache.set(cacheKey, promise);
+  return promise;
+}
+
+async function buildMap(buffer, mapData) {
   const { vertexCount, attributes } = mapData;
   const geometry = new THREE.BufferGeometry();
   const positions = new Float32Array(buffer, attributes.position.offset, vertexCount * 3);
@@ -230,12 +271,10 @@ function buildMap(buffer, mapData) {
   geometry.setDrawRange(0, mapData.visibleVertexCount);
   geometry.computeBoundingSphere();
 
-  const categories = [...new Set(mapData.groups.map((group) => group.material))];
-  const materials = makeMaterials(categories);
-  const categoryIndex = new Map(categories.map((category, index) => [category, index]));
-  for (const group of mapData.groups) {
-    geometry.addGroup(group.start, group.count, categoryIndex.get(group.material));
-  }
+  const materials = await Promise.all(
+    mapData.groups.map((group) => sourceMaterial(group.material, group.category, false)),
+  );
+  mapData.groups.forEach((group, index) => geometry.addGroup(group.start, group.count, index));
 
   mapMesh = new THREE.Mesh(geometry, materials);
   mapMesh.name = mapData.name;
@@ -251,6 +290,75 @@ function buildMap(buffer, mapData) {
     maxLeafTris: 18,
     indirect: true,
   });
+}
+
+async function buildProps(buffer, propsData, mapData) {
+  const { attributes, vertexCount, indexCount } = propsData;
+  const positions = new Float32Array(buffer, attributes.position.offset, vertexCount * 3);
+  const normals = new Int16Array(buffer, attributes.normal.offset, vertexCount * 3);
+  const uvs = new Float32Array(buffer, attributes.uv.offset, vertexCount * 2);
+  const indices = new Uint32Array(buffer, attributes.index.offset, indexCount);
+  const propGroups = mapData.props?.groups || [];
+
+  const requestedMaterials = new Set();
+  for (const group of propGroups) {
+    const model = propsData.models[group.model];
+    if (!model) continue;
+    for (const mesh of model.meshes) {
+      requestedMaterials.add(mesh.materials[String(group.skin)] || mesh.materials['0']);
+    }
+  }
+  await Promise.all([...requestedMaterials].map((key) => sourceMaterial(key, 'default', true)));
+
+  propRoot = new THREE.Group();
+  propRoot.name = 'TF2 props';
+  const matrix = new THREE.Matrix4();
+  let drawGroups = 0;
+
+  for (const group of propGroups) {
+    const model = propsData.models[group.model];
+    if (!model) continue;
+    const instanceCount = Math.floor(group.matrices.length / 16);
+    for (const meshInfo of model.meshes) {
+      const geometry = new THREE.BufferGeometry();
+      const vertexStart = meshInfo.vertexOffset;
+      const vertexEnd = vertexStart + meshInfo.vertexCount;
+      geometry.setAttribute(
+        'position',
+        new THREE.BufferAttribute(positions.subarray(vertexStart * 3, vertexEnd * 3), 3),
+      );
+      geometry.setAttribute(
+        'normal',
+        new THREE.BufferAttribute(normals.subarray(vertexStart * 3, vertexEnd * 3), 3, true),
+      );
+      geometry.setAttribute(
+        'uv',
+        new THREE.BufferAttribute(uvs.subarray(vertexStart * 2, vertexEnd * 2), 2),
+      );
+      geometry.setIndex(
+        new THREE.BufferAttribute(
+          indices.subarray(meshInfo.indexOffset, meshInfo.indexOffset + meshInfo.indexCount),
+          1,
+        ),
+      );
+      geometry.computeBoundingSphere();
+
+      const materialKey = meshInfo.materials[String(group.skin)] || meshInfo.materials['0'];
+      const material = await sourceMaterial(materialKey, 'default', true);
+      const instances = new THREE.InstancedMesh(geometry, material, instanceCount);
+      instances.name = `${group.model} · skin ${group.skin}`;
+      for (let index = 0; index < instanceCount; index += 1) {
+        matrix.fromArray(group.matrices, index * 16);
+        instances.setMatrixAt(index, matrix);
+      }
+      instances.instanceMatrix.needsUpdate = true;
+      instances.computeBoundingSphere();
+      propRoot.add(instances);
+      drawGroups += 1;
+    }
+  }
+  scene.add(propRoot);
+  return drawGroups;
 }
 
 function setPlayerFromFeet(feet) {
@@ -419,19 +527,33 @@ window.addEventListener('resize', () => {
 
 async function initialise() {
   try {
-    setLoading(0.05, 'กำลังอ่านข้อมูลแมพ...');
-    const metadataResponse = await fetch(`${MAP_URL}.json`);
+    setLoading(0.04, 'กำลังอ่านข้อมูลแมพและ TF2 assets...');
+    const [metadataResponse, materialResponse, propsResponse] = await Promise.all([
+      fetch(`${MAP_URL}.json`),
+      fetch(`${TF2_URL}/materials.json`),
+      fetch(`${TF2_URL}/props.json`),
+    ]);
     if (!metadataResponse.ok) throw new Error(`ไม่พบ metadata ของแมพ (${metadataResponse.status})`);
+    if (!materialResponse.ok) throw new Error(`ไม่พบ TF2 materials (${materialResponse.status})`);
+    if (!propsResponse.ok) throw new Error(`ไม่พบ TF2 props (${propsResponse.status})`);
     metadata = await metadataResponse.json();
+    materialLibrary = await materialResponse.json();
+    const propsData = await propsResponse.json();
 
-    setLoading(0.12, 'กำลังโหลด geometry จาก BSP...');
-    const buffer = await fetchBinaryWithProgress(`${MAP_URL}.bin`, (progress) => {
-      setLoading(0.12 + progress * 0.68, 'กำลังโหลด geometry จาก BSP...');
+    setLoading(0.1, 'กำลังโหลด geometry จาก BSP...');
+    const mapBuffer = await fetchBinaryWithProgress(`${MAP_URL}.bin`, (progress) => {
+      setLoading(0.1 + progress * 0.2, 'กำลังโหลด geometry จาก BSP...');
     });
 
-    setLoading(0.84, 'กำลังสร้างฉากและวัสดุ...');
+    setLoading(0.31, 'กำลังโหลด texture จริงจาก TF2...');
     await new Promise((resolve) => requestAnimationFrame(resolve));
-    buildMap(buffer, metadata);
+    await buildMap(mapBuffer, metadata);
+
+    setLoading(0.61, 'กำลังโหลดโมเดลของตกแต่ง...');
+    const propsBuffer = await fetchBinaryWithProgress(`${TF2_URL}/props.bin`, (progress) => {
+      setLoading(0.61 + progress * 0.22, 'กำลังโหลดโมเดลของตกแต่ง...');
+    });
+    const propDrawGroups = await buildProps(propsBuffer, propsData, metadata);
 
     setLoading(0.94, 'กำลังสร้างระบบชน...');
     await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -440,7 +562,10 @@ async function initialise() {
     ready = true;
 
     setLoading(1, 'พร้อมเข้าแมพ');
-    menuStatus.textContent = `${metadata.stats.visibleTriangles.toLocaleString()} TRIANGLES · พร้อมเล่น`;
+    menuStatus.textContent = `${metadata.stats.visibleTriangles.toLocaleString()} MAP TRIANGLES · ${metadata.props.instanceCount.toLocaleString()} PROPS · พร้อมเล่น`;
+    console.info(
+      `Loaded ${materialLibrary.stats.textures} TF2 textures and ${propDrawGroups} instanced prop draw groups`,
+    );
     setTimeout(() => {
       loadingScreen.classList.add('hidden');
       menu.classList.remove('hidden');

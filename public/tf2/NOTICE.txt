@@ -1,0 +1,2 @@
+Team Fortress 2 textures and model geometry are © Valve Corporation.
+Converted for this non-commercial fan-made map viewer; Valve is not affiliated with this project.
