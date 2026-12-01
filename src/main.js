@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-solid-surfaces';
+const DATA_VERSION = '2026-12-01-source-uv-orientation';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -242,10 +242,10 @@ async function loadSourceTexture(filename) {
       textureLoader.loadAsync(`${TF2_URL}/${filename}`).then((texture) => {
         texture.wrapS = THREE.RepeatWrapping;
         texture.wrapT = THREE.RepeatWrapping;
-        // Source model/BSP UVs and decoded VTF pixels both use a top-left origin.
-        // Three.js flips uploaded images by default, which made foliage sample the
-        // wrong half of its atlas and produced the torn black/white cards on video.
-        texture.flipY = false;
+        // Source UV v=0 addresses the top of the decoded VTF. WebGL samples v=0
+        // from the bottom, so Three.js must flip image rows during upload. Disabling
+        // this mapped atlas end caps onto prop side walls, creating fake black holes.
+        texture.flipY = true;
         texture.colorSpace = THREE.SRGBColorSpace;
         texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
         return texture;
