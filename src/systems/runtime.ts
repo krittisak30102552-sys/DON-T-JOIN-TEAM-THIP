@@ -27,6 +27,7 @@ function applySettings() {
   g.Rf.flyBoostSpeed = s.fly * 1.9;
   g.sens = s.sens;
   g.setFov(s.fov);
+  g.setRenderQuality(s.quality);
   audio.setVolumes({ master: s.master, sfx: s.sfx, ambient: s.ambient });
 }
 

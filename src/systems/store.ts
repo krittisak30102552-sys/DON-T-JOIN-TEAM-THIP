@@ -9,6 +9,7 @@ export interface Settings {
   run: number;
   fly: number;
   fov: number;
+  quality: "auto" | "beauty" | "smooth";
   touch: "auto" | "on" | "off";
   btnScale: number; // 0.7..1.5
   dayMinutes: number; // minutes per full day
@@ -26,6 +27,7 @@ export const DEFAULTS: Settings = {
   run: 8.4,
   fly: 12,
   fov: 75,
+  quality: "auto",
   touch: "auto",
   btnScale: 1,
   dayMinutes: 8,
