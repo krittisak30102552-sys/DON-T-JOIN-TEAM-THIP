@@ -7,3 +7,5 @@ tf2_assets_for_gorge.zip
 __pycache__/
 *.pyc
 .DS_Store
+
+google_drive/
