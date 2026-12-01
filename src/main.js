@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-bsp-ambient-lighting';
+const DATA_VERSION = '2026-12-01-follow-sun-shadows';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -43,6 +43,12 @@ renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.12;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// A camera-following shadow volume is refreshed on meaningful movement rather than
+// rerendering the whole TF2 scene into a shadow map every frame.
+renderer.shadowMap.autoUpdate = false;
+renderer.shadowMap.needsUpdate = true;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0x708c94, 0.0055);
@@ -58,9 +64,26 @@ camera.rotation.order = 'YXZ';
 scene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9));
 skyScene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9));
 const sun = new THREE.DirectionalLight(0xffe5bd, 0.65);
-sun.position.set(-70, 110, 35);
-scene.add(sun);
+const sunTarget = new THREE.Object3D();
+const sunOffset = new THREE.Vector3(-70, 110, 35);
+const shadowFocus = new THREE.Vector3(Number.POSITIVE_INFINITY, 0, 0);
+sun.position.copy(sunOffset);
+sun.target = sunTarget;
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -46;
+sun.shadow.camera.right = 46;
+sun.shadow.camera.top = 46;
+sun.shadow.camera.bottom = -46;
+sun.shadow.camera.near = 20;
+sun.shadow.camera.far = 190;
+sun.shadow.camera.updateProjectionMatrix();
+sun.shadow.bias = -0.00018;
+sun.shadow.normalBias = 0.035;
+sun.shadow.radius = 2;
+scene.add(sun, sunTarget);
 const skySun = sun.clone();
+skySun.castShadow = false;
 skyScene.add(skySun);
 
 let metadata;
@@ -262,7 +285,26 @@ async function loadSourceTexture(filename) {
   return textureCache.get(filename);
 }
 
-function applySourceAmbientCube(material, selfIlluminated) {
+function addShadowMaskToFragment(shader) {
+  shader.fragmentShader = shader.fragmentShader.replace(
+    '#include <shadowmap_pars_fragment>',
+    `#include <shadowmap_pars_fragment>
+#include <shadowmask_pars_fragment>`,
+  );
+}
+
+function applyBakedWorldShadow(material) {
+  material.onBeforeCompile = (shader) => {
+    addShadowMaskToFragment(shader);
+    shader.fragmentShader = shader.fragmentShader.replace(
+      'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
+      'vec3 outgoingLight = diffuseColor.rgb * mix(0.62, 1.0, getShadowMask());',
+    );
+  };
+  material.customProgramCacheKey = () => 'bsp-baked-light-with-sun-shadow-v1';
+}
+
+function applySourceAmbientCube(material, selfIllumMode) {
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -292,15 +334,18 @@ vSourceAmbient =
       `#include <common>
 varying vec3 vSourceAmbient;`,
     );
-    const selfIllumination = selfIlluminated
-      ? ' + diffuseColor.rgb * sampledDiffuseColor.a * 0.28'
-      : '';
+    addShadowMaskToFragment(shader);
+    const selfIllumination = selfIllumMode === 'luminance'
+      ? ' + diffuseColor.rgb * smoothstep(0.18, 0.65, max(max(sampledDiffuseColor.r, sampledDiffuseColor.g), sampledDiffuseColor.b)) * 0.28'
+      : selfIllumMode === 'alpha'
+        ? ' + diffuseColor.rgb * sampledDiffuseColor.a * 0.28'
+        : '';
     shader.fragmentShader = shader.fragmentShader.replace(
       'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
-      `vec3 outgoingLight = diffuseColor.rgb * vSourceAmbient${selfIllumination};`,
+      `vec3 outgoingLight = diffuseColor.rgb * vSourceAmbient * mix(0.58, 1.0, getShadowMask())${selfIllumination};`,
     );
   };
-  material.customProgramCacheKey = () => `source-ambient-cube-v1:${selfIlluminated ? 1 : 0}`;
+  material.customProgramCacheKey = () => `source-ambient-cube-shadow-v2:${selfIllumMode}`;
 }
 
 async function sourceMaterial(materialKey, category = 'default', lit = false, fog = true, variant = '') {
@@ -350,7 +395,16 @@ async function sourceMaterial(materialKey, category = 'default', lit = false, fo
         ? new THREE.Color().setRGB(...source.color, THREE.SRGBColorSpace)
         : new THREE.Color(0xffffff);
       material = new THREE.MeshLambertMaterial({ ...common, color });
-      applySourceAmbientCube(material, Boolean(source.emissive));
+      applySourceAmbientCube(
+        material,
+        source.selfIllumMode || (source.emissive ? 'alpha' : 'none'),
+      );
+    } else if (!transparent && !source.unlit && !source.emissive && sourceCategory !== 'light') {
+      // The BSP vertex colours already contain VRAD illumination. Lambert is used
+      // only to expose Three's shadow coordinates; the shader retains the baked
+      // colour and applies the moving sun shadow as a contrast multiplier.
+      material = new THREE.MeshLambertMaterial({ ...common, vertexColors: true });
+      applyBakedWorldShadow(material);
     } else {
       material = new THREE.MeshBasicMaterial({ ...common, vertexColors: true });
     }
@@ -382,6 +436,8 @@ async function buildMap(buffer, mapData) {
 
   mapMesh = new THREE.Mesh(geometry, materials);
   mapMesh.name = mapData.name;
+  mapMesh.castShadow = true;
+  mapMesh.receiveShadow = true;
   mapMesh.matrixAutoUpdate = false;
   mapMesh.updateMatrix();
   scene.add(mapMesh);
@@ -753,6 +809,9 @@ async function buildProps(buffer, propsData, mapData) {
       );
       const instances = new THREE.InstancedMesh(geometry, material, instanceCount);
       instances.name = `${group.skybox ? '3D skybox · ' : ''}${group.model} · skin ${group.skin}`;
+      instances.castShadow =
+        !group.skybox && !material.transparent && !isVisualOnlyProp(group.model);
+      instances.receiveShadow = !group.skybox && material.isMeshLambertMaterial;
       for (let index = 0; index < instanceCount; index += 1) {
         matrix.fromArray(group.matrices, index * 16);
         if (group.skybox) matrix.premultiply(skyboxTransform);
@@ -808,6 +867,7 @@ function updateDoors(delta) {
       instances.setMatrixAt(door.instance, door.matrix);
       instances.instanceMatrix.needsUpdate = true;
     }
+    renderer.shadowMap.needsUpdate = true;
   }
 }
 
@@ -1020,6 +1080,23 @@ function updateHud(now) {
   }
 }
 
+function updateSunShadow() {
+  // Quantising the focus avoids sub-pixel shadow shimmer and limits the expensive
+  // shadow pass to meaningful player movement. The 92 m box follows both walking
+  // and Fly Mode, so nearby railings, rocks and props retain contact shadows.
+  const step = 0.6;
+  const x = Math.round(camera.position.x / step) * step;
+  const y = Math.round(camera.position.y / step) * step;
+  const z = Math.round(camera.position.z / step) * step;
+  if (shadowFocus.x === x && shadowFocus.y === y && shadowFocus.z === z) return;
+  shadowFocus.set(x, y, z);
+  sunTarget.position.copy(shadowFocus);
+  sun.position.copy(shadowFocus).add(sunOffset);
+  sunTarget.updateMatrixWorld();
+  sun.updateMatrixWorld();
+  renderer.shadowMap.needsUpdate = true;
+}
+
 function animate(now) {
   requestAnimationFrame(animate);
   const delta = Math.min((now - lastTime) / 1000, 0.05);
@@ -1028,6 +1105,7 @@ function animate(now) {
   if (ready && pointerLocked) updatePlayer(delta);
   if (ready) {
     updateDoors(delta);
+    updateSunShadow();
     updateHud(now);
   }
   for (const texture of waterTextures) {
