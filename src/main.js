@@ -239,20 +239,23 @@ async function sourceMaterial(materialKey, category = 'default', lit = false, fo
   const promise = (async () => {
     const source = materialLibrary?.materials?.[materialKey] || {};
     const sourceCategory = source.category || category || 'default';
-    const transparent = source.transparent || sourceCategory === 'glass' || sourceCategory === 'water';
+    const isWorldWater = !lit && sourceCategory === 'water';
+    // Material names such as water_pipes and water_machinery are ordinary opaque
+    // metal props. Transparency must follow the VMT shader/flags, not a filename.
+    const transparent = Boolean(source.transparent) || sourceCategory === 'glass' || isWorldWater;
     const map = (await loadSourceTexture(source.texture)) ||
       makeTexture(sourceCategory, renderer.capabilities.getMaxAnisotropy());
     const common = {
       map,
-      side: !lit || source.doubleSide || transparent ? THREE.DoubleSide : THREE.FrontSide,
+      side: !lit || source.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
       fog,
       transparent,
-      opacity: sourceCategory === 'water' ? 0.76 : sourceCategory === 'glass' && !source.texture ? 0.58 : 1,
+      opacity: isWorldWater ? 0.76 : sourceCategory === 'glass' && !source.texture ? 0.58 : 1,
       depthWrite: !transparent,
       alphaTest: source.alphaTest ? 0.42 : 0,
     };
     let material;
-    if (!lit && sourceCategory === 'water') {
+    if (isWorldWater) {
       // Source water is a shader rather than a flat diffuse texture. A translucent,
       // highlighted surface keeps the channel readable without shipping cubemaps.
       waterTextures.add(map);

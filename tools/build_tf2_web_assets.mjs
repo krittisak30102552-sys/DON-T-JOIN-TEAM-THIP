@@ -122,7 +122,9 @@ function truthy(value) {
 
 function categoryFor(value) {
   const name = value.toLowerCase();
-  if (name.includes('water')) return 'water';
+  // A water directory denotes a surface material; names such as water_pipes,
+  // water_barrel and water_machinery are opaque props and must not be blended.
+  if (name.includes('/water/')) return 'water';
   if (name.includes('glass')) return 'glass';
   if (name.includes('foliage') || name.includes('grass') || name.includes('tree')) return 'grass';
   if (['dirt', 'rock', 'gravel', 'sand', 'cliff'].some((token) => name.includes(token))) return 'earth';
@@ -230,7 +232,10 @@ function hashName(value) {
 }
 
 const mapMetadata = JSON.parse(fs.readFileSync(MAP_METADATA, 'utf8'));
-const propGroups = mapMetadata.props?.groups || [];
+const propGroups = [
+  ...(mapMetadata.props?.groups || []),
+  ...(mapMetadata.skybox?.groups || []),
+];
 const skinsByModel = new Map();
 for (const group of propGroups) {
   const model = normalise(group.model);
