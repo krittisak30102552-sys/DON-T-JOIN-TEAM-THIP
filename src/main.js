@@ -5,16 +5,19 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-clip-fix';
+const DATA_VERSION = '2026-12-01-solid-flight';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
   eyeOffset: 0.12,
   walkSpeed: 5.4,
   runSpeed: 8.4,
+  flySpeed: 12,
+  flyBoostSpeed: 24,
   jumpSpeed: 7.4,
   gravity: 23,
 };
+const PROP_COLLISION_CELL_SIZE = 8;
 
 const canvas = document.querySelector('#game');
 const loadingScreen = document.querySelector('#loading');
@@ -29,6 +32,7 @@ const toast = document.querySelector('#toast');
 const coordinateLabel = document.querySelector('#coordinates');
 const speedLabel = document.querySelector('#speed');
 const groundLabel = document.querySelector('#ground-state');
+const modeLabel = document.querySelector('#mode-state');
 const fpsLabel = document.querySelector('#fps');
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
@@ -59,13 +63,15 @@ let metadata;
 let materialLibrary;
 let mapMesh;
 let collisionGeometry;
-let propCollisionGeometry;
+const propCollisionCells = new Map();
+let propCollisionRecordCount = 0;
 let propRoot;
 let skyboxRoot;
 let ready = false;
 let hasEntered = false;
 let pointerLocked = false;
 let onGround = false;
+let flyMode = false;
 let yaw = 0;
 let pitch = 0;
 let jumpQueued = false;
@@ -86,6 +92,17 @@ const tempVector2 = new THREE.Vector3();
 const tempVector3 = new THREE.Vector3();
 const trianglePoint = new THREE.Vector3();
 const capsulePoint = new THREE.Vector3();
+const localCapsuleStart = new THREE.Vector3();
+const localCapsuleEnd = new THREE.Vector3();
+const localCapsuleBefore = new THREE.Vector3();
+const localSegment = new THREE.Line3(localCapsuleStart, localCapsuleEnd);
+const localBox = new THREE.Box3();
+const localTrianglePoint = new THREE.Vector3();
+const localCapsulePoint = new THREE.Vector3();
+const localCollisionDirection = new THREE.Vector3();
+const localCapsuleMidpoint = new THREE.Vector3();
+const correctedWorldPoint = new THREE.Vector3();
+const propCandidates = new Set();
 const textureLoader = new THREE.TextureLoader();
 const textureCache = new Map();
 const materialCache = new Map();
@@ -371,9 +388,151 @@ function appendCollisionBox(target, bounds, matrix) {
   }
 }
 
-function forceSceneryCollision(model) {
-  return /models\/props_forest\/(cliff|rock)/.test(model) ||
-    /models\/props_foliage\/tree_pine01_(4|8)cluster/.test(model);
+function isVisualOnlyProp(model) {
+  return /models\/props_lights\/light_cone/.test(model) ||
+    /models\/props_(forest|camp)\/.*waterfall/.test(model);
+}
+
+function foliageTrunkBounds(modelName, model, positions) {
+  const points = [];
+  const sourceBounds = modelBounds(model, positions);
+  for (const mesh of model.meshes) {
+    const end = mesh.vertexOffset + mesh.vertexCount;
+    for (let index = mesh.vertexOffset; index < end; index += 1) {
+      points.push([positions[index * 3], positions[index * 3 + 2]]);
+    }
+  }
+
+  // Foliage models use large alpha-tested cards. Colliding with those cards would
+  // create invisible walls around the canopy, so infer one physical trunk per tree.
+  const clusterMatch = /tree.*_(\d+)cluster/.exec(modelName);
+  const count = clusterMatch ? Number(clusterMatch[1]) : 1;
+  const mean = points.reduce(
+    (sum, point) => [sum[0] + point[0] / points.length, sum[1] + point[1] / points.length],
+    [0, 0],
+  );
+  const centroids = [points.reduce((closest, point) => {
+    const distance = (point[0] - mean[0]) ** 2 + (point[1] - mean[1]) ** 2;
+    return distance < closest.distance ? { point, distance } : closest;
+  }, { point: points[0], distance: Infinity }).point.slice()];
+
+  while (centroids.length < count) {
+    let furthest = points[0];
+    let furthestDistance = -1;
+    for (const point of points) {
+      const distance = Math.min(...centroids.map((centroid) =>
+        (point[0] - centroid[0]) ** 2 + (point[1] - centroid[1]) ** 2));
+      if (distance > furthestDistance) {
+        furthest = point;
+        furthestDistance = distance;
+      }
+    }
+    centroids.push(furthest.slice());
+  }
+
+  for (let iteration = 0; iteration < 24; iteration += 1) {
+    const sums = centroids.map(() => [0, 0, 0]);
+    for (const point of points) {
+      let nearest = 0;
+      let nearestDistance = Infinity;
+      for (let index = 0; index < centroids.length; index += 1) {
+        const distance = (point[0] - centroids[index][0]) ** 2 +
+          (point[1] - centroids[index][1]) ** 2;
+        if (distance < nearestDistance) {
+          nearest = index;
+          nearestDistance = distance;
+        }
+      }
+      sums[nearest][0] += point[0];
+      sums[nearest][1] += point[1];
+      sums[nearest][2] += 1;
+    }
+    let movement = 0;
+    for (let index = 0; index < centroids.length; index += 1) {
+      if (!sums[index][2]) continue;
+      const nextX = sums[index][0] / sums[index][2];
+      const nextZ = sums[index][1] / sums[index][2];
+      movement = Math.max(
+        movement,
+        Math.abs(nextX - centroids[index][0]),
+        Math.abs(nextZ - centroids[index][1]),
+      );
+      centroids[index][0] = nextX;
+      centroids[index][1] = nextZ;
+    }
+    if (movement < 0.001) break;
+  }
+
+  const halfWidth = 0.42;
+  return centroids.map(([x, z]) => new THREE.Box3(
+    new THREE.Vector3(x - halfWidth, sourceBounds.min.y, z - halfWidth),
+    new THREE.Vector3(x + halfWidth, sourceBounds.max.y, z + halfWidth),
+  ));
+}
+
+function createModelCollision(modelName, model, positions, indices, sharedPositionAttribute) {
+  const geometry = new THREE.BufferGeometry();
+  let localBounds;
+
+  if (/models\/props_foliage\/tree/.test(modelName)) {
+    const trunks = foliageTrunkBounds(modelName, model, positions);
+    const proxyPositions = [];
+    const identity = new THREE.Matrix4();
+    localBounds = new THREE.Box3();
+    for (const bounds of trunks) {
+      appendCollisionBox(proxyPositions, bounds, identity);
+      localBounds.union(bounds);
+    }
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(proxyPositions, 3));
+  } else {
+    const modelIndices = new Uint32Array(
+      model.meshes.reduce((count, mesh) => count + mesh.indexCount, 0),
+    );
+    let target = 0;
+    for (const mesh of model.meshes) {
+      const end = mesh.indexOffset + mesh.indexCount;
+      for (let offset = mesh.indexOffset; offset < end; offset += 1) {
+        modelIndices[target] = indices[offset] + mesh.vertexOffset;
+        target += 1;
+      }
+    }
+    geometry.setAttribute('position', sharedPositionAttribute);
+    geometry.setIndex(new THREE.BufferAttribute(modelIndices, 1));
+    localBounds = modelBounds(model, positions);
+  }
+
+  geometry.boundsTree = new MeshBVH(geometry, { maxLeafTris: 18, indirect: true });
+  return { geometry, localBounds };
+}
+
+function collisionCellKey(x, y, z) {
+  return `${x},${y},${z}`;
+}
+
+function addPropCollisionRecord(collision, matrix) {
+  const worldBounds = collision.localBounds.clone().applyMatrix4(matrix);
+  const record = {
+    geometry: collision.geometry,
+    matrix: matrix.clone(),
+    inverse: matrix.clone().invert(),
+    worldBounds,
+  };
+  const minX = Math.floor(worldBounds.min.x / PROP_COLLISION_CELL_SIZE);
+  const minY = Math.floor(worldBounds.min.y / PROP_COLLISION_CELL_SIZE);
+  const minZ = Math.floor(worldBounds.min.z / PROP_COLLISION_CELL_SIZE);
+  const maxX = Math.floor(worldBounds.max.x / PROP_COLLISION_CELL_SIZE);
+  const maxY = Math.floor(worldBounds.max.y / PROP_COLLISION_CELL_SIZE);
+  const maxZ = Math.floor(worldBounds.max.z / PROP_COLLISION_CELL_SIZE);
+  for (let x = minX; x <= maxX; x += 1) {
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let z = minZ; z <= maxZ; z += 1) {
+        const key = collisionCellKey(x, y, z);
+        if (!propCollisionCells.has(key)) propCollisionCells.set(key, []);
+        propCollisionCells.get(key).push(record);
+      }
+    }
+  }
+  propCollisionRecordCount += 1;
 }
 
 async function buildProps(buffer, propsData, mapData) {
@@ -415,31 +574,31 @@ async function buildProps(buffer, propsData, mapData) {
     skyboxTransform.setPosition(-x * scale, -y * scale, -z * scale);
   }
 
-  // The BSP records which props use VPhysics collision. Coarse oriented boxes are
-  // enough to keep the player camera outside their meshes without expanding 1.7M
-  // instanced triangles into another heavyweight runtime stream.
-  const collisionPositions = [];
-  const boundsCache = new Map();
+  // Reuse one exact visual-mesh BVH per model, then put lightweight instance records
+  // into a spatial hash. This keeps the player outside real prop surfaces without the
+  // huge invisible blockers produced by whole-model AABBs (especially pipes, rails,
+  // and concave scenery). Only visual effects such as light cones and waterfalls pass
+  // through; foliage gets inferred trunk proxies rather than solid alpha-card canopies.
+  propCollisionCells.clear();
+  propCollisionRecordCount = 0;
+  const modelCollisions = new Map();
+  const sharedPositionAttribute = new THREE.BufferAttribute(positions, 3);
   for (const group of propGroups) {
-    if (group.skybox) continue;
-    const collisionMatrices = forceSceneryCollision(group.model)
-      ? group.matrices
-      : group.collisionMatrices || [];
-    if (!collisionMatrices.length) continue;
+    if (group.skybox || isVisualOnlyProp(group.model)) continue;
     const model = propsData.models[group.model];
     if (!model) continue;
-    if (!boundsCache.has(group.model)) boundsCache.set(group.model, modelBounds(model, positions));
-    const bounds = boundsCache.get(group.model);
-    for (let offset = 0; offset < collisionMatrices.length; offset += 16) {
-      matrix.fromArray(collisionMatrices, offset);
-      appendCollisionBox(collisionPositions, bounds, matrix);
+    if (!modelCollisions.has(group.model)) {
+      modelCollisions.set(
+        group.model,
+        createModelCollision(group.model, model, positions, indices, sharedPositionAttribute),
+      );
+    }
+    const collision = modelCollisions.get(group.model);
+    for (let offset = 0; offset < group.matrices.length; offset += 16) {
+      matrix.fromArray(group.matrices, offset);
+      addPropCollisionRecord(collision, matrix);
     }
   }
-  propCollisionGeometry = new THREE.BufferGeometry();
-  propCollisionGeometry.setAttribute(
-    'position',
-    new THREE.Float32BufferAttribute(collisionPositions, 3),
-  );
 
   let drawGroups = 0;
 
@@ -517,30 +676,105 @@ function resetPlayer() {
   setPlayerFromFeet(spawn);
 }
 
-function resolveCollisions() {
-  const before = tempVector2.copy(playerCapsule.start);
-  tempBox.makeEmpty();
-  tempBox.expandByPoint(playerCapsule.start);
-  tempBox.expandByPoint(playerCapsule.end);
-  tempBox.min.addScalar(-playerCapsule.radius);
-  tempBox.max.addScalar(playerCapsule.radius);
+function updateCapsuleBox(box, start, end, radius) {
+  box.makeEmpty();
+  box.expandByPoint(start);
+  box.expandByPoint(end);
+  box.min.addScalar(-radius);
+  box.max.addScalar(radius);
+}
 
-  const geometries = [collisionGeometry, propCollisionGeometry].filter(
-    (geometry) => geometry?.boundsTree,
-  );
-  for (const geometry of geometries) {
-    geometry.boundsTree.shapecast({
-      intersectsBounds: (box) => box.intersectsBox(tempBox),
+function pushCapsuleOutOfMap() {
+  updateCapsuleBox(tempBox, playerCapsule.start, playerCapsule.end, playerCapsule.radius);
+  collisionGeometry.boundsTree.shapecast({
+    intersectsBounds: (box) => box.intersectsBox(tempBox),
+    intersectsTriangle: (triangle) => {
+      const distance = triangle.closestPointToSegment(capsuleSegment, trianglePoint, capsulePoint);
+      if (distance >= playerCapsule.radius) return;
+      const depth = playerCapsule.radius - distance;
+      const direction = capsulePoint.sub(trianglePoint);
+      if (direction.lengthSq() < 1e-12) {
+        triangle.getNormal(direction);
+        tempVector3.addVectors(playerCapsule.start, playerCapsule.end).multiplyScalar(0.5);
+        if (direction.dot(tempVector3.sub(triangle.a)) < 0) direction.negate();
+      } else {
+        direction.normalize();
+      }
+      playerCapsule.start.addScaledVector(direction, depth);
+      playerCapsule.end.addScaledVector(direction, depth);
+    },
+  });
+}
+
+function collectNearbyPropCollisions() {
+  updateCapsuleBox(tempBox, playerCapsule.start, playerCapsule.end, playerCapsule.radius);
+  propCandidates.clear();
+  const minX = Math.floor(tempBox.min.x / PROP_COLLISION_CELL_SIZE);
+  const minY = Math.floor(tempBox.min.y / PROP_COLLISION_CELL_SIZE);
+  const minZ = Math.floor(tempBox.min.z / PROP_COLLISION_CELL_SIZE);
+  const maxX = Math.floor(tempBox.max.x / PROP_COLLISION_CELL_SIZE);
+  const maxY = Math.floor(tempBox.max.y / PROP_COLLISION_CELL_SIZE);
+  const maxZ = Math.floor(tempBox.max.z / PROP_COLLISION_CELL_SIZE);
+  for (let x = minX; x <= maxX; x += 1) {
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let z = minZ; z <= maxZ; z += 1) {
+        const records = propCollisionCells.get(collisionCellKey(x, y, z));
+        if (records) for (const record of records) propCandidates.add(record);
+      }
+    }
+  }
+}
+
+function pushCapsuleOutOfProps() {
+  collectNearbyPropCollisions();
+  for (const record of propCandidates) {
+    if (!record.worldBounds.intersectsBox(tempBox)) continue;
+    localCapsuleStart.copy(playerCapsule.start).applyMatrix4(record.inverse);
+    localCapsuleEnd.copy(playerCapsule.end).applyMatrix4(record.inverse);
+    localCapsuleBefore.copy(localCapsuleStart);
+    updateCapsuleBox(localBox, localCapsuleStart, localCapsuleEnd, playerCapsule.radius);
+
+    record.geometry.boundsTree.shapecast({
+      intersectsBounds: (box) => box.intersectsBox(localBox),
       intersectsTriangle: (triangle) => {
-        const distance = triangle.closestPointToSegment(capsuleSegment, trianglePoint, capsulePoint);
-        if (distance < playerCapsule.radius) {
-          const depth = playerCapsule.radius - distance;
-          const direction = capsulePoint.sub(trianglePoint).normalize();
-          playerCapsule.start.addScaledVector(direction, depth);
-          playerCapsule.end.addScaledVector(direction, depth);
+        const distance = triangle.closestPointToSegment(
+          localSegment,
+          localTrianglePoint,
+          localCapsulePoint,
+        );
+        if (distance >= playerCapsule.radius) return;
+        const depth = playerCapsule.radius - distance;
+        localCollisionDirection.subVectors(localCapsulePoint, localTrianglePoint);
+        if (localCollisionDirection.lengthSq() < 1e-12) {
+          triangle.getNormal(localCollisionDirection);
+          localCapsuleMidpoint.addVectors(localCapsuleStart, localCapsuleEnd).multiplyScalar(0.5);
+          if (localCollisionDirection.dot(localCapsuleMidpoint.sub(triangle.a)) < 0) {
+            localCollisionDirection.negate();
+          }
+        } else {
+          localCollisionDirection.normalize();
         }
+        localCapsuleStart.addScaledVector(localCollisionDirection, depth);
+        localCapsuleEnd.addScaledVector(localCollisionDirection, depth);
       },
     });
+
+    if (localCapsuleStart.distanceToSquared(localCapsuleBefore) > 1e-12) {
+      correctedWorldPoint.copy(localCapsuleStart).applyMatrix4(record.matrix);
+      correctedWorldPoint.sub(playerCapsule.start);
+      playerCapsule.start.add(correctedWorldPoint);
+      playerCapsule.end.add(correctedWorldPoint);
+    }
+  }
+}
+
+function resolveCollisions() {
+  const before = tempVector2.copy(playerCapsule.start);
+  // Alternating the map and prop solvers prevents a correction from pushing the
+  // capsule through an adjacent surface at tight wall/prop seams.
+  for (let iteration = 0; iteration < 2; iteration += 1) {
+    pushCapsuleOutOfMap();
+    pushCapsuleOutOfProps();
   }
 
   const correction = tempVector.subVectors(playerCapsule.start, before);
@@ -558,25 +792,44 @@ function resolveCollisions() {
 function updatePlayer(delta) {
   const forwardAmount = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0);
   const rightAmount = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
-  const input = tempVector.set(rightAmount, 0, -forwardAmount);
-  if (input.lengthSq() > 1) input.normalize();
-  input.applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw);
-
   const running = keys.has('ShiftLeft') || keys.has('ShiftRight');
-  const targetSpeed = running ? PLAYER.runSpeed : PLAYER.walkSpeed;
-  const targetX = input.x * targetSpeed;
-  const targetZ = input.z * targetSpeed;
-  const acceleration = onGround ? 15 : 3.2;
-  const blend = 1 - Math.exp(-acceleration * delta);
-  velocity.x = THREE.MathUtils.lerp(velocity.x, targetX, blend);
-  velocity.z = THREE.MathUtils.lerp(velocity.z, targetZ, blend);
 
-  if (jumpQueued && onGround) {
-    velocity.y = PLAYER.jumpSpeed;
+  if (flyMode) {
+    const verticalAmount = (keys.has('Space') ? 1 : 0) -
+      (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0);
+    const input = tempVector.set(0, 0, 0);
+    const forward = tempVector2.set(0, 0, -1).applyEuler(camera.rotation);
+    const right = tempVector3.set(1, 0, 0).applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw);
+    input.addScaledVector(forward, forwardAmount);
+    input.addScaledVector(right, rightAmount);
+    input.y += verticalAmount;
+    if (input.lengthSq() > 1) input.normalize();
+
+    const targetSpeed = running ? PLAYER.flyBoostSpeed : PLAYER.flySpeed;
+    const blend = 1 - Math.exp(-8 * delta);
+    velocity.lerp(input.multiplyScalar(targetSpeed), blend);
+    jumpQueued = false;
     onGround = false;
+  } else {
+    const input = tempVector.set(rightAmount, 0, -forwardAmount);
+    if (input.lengthSq() > 1) input.normalize();
+    input.applyAxisAngle(THREE.Object3D.DEFAULT_UP, yaw);
+
+    const targetSpeed = running ? PLAYER.runSpeed : PLAYER.walkSpeed;
+    const targetX = input.x * targetSpeed;
+    const targetZ = input.z * targetSpeed;
+    const acceleration = onGround ? 15 : 3.2;
+    const blend = 1 - Math.exp(-acceleration * delta);
+    velocity.x = THREE.MathUtils.lerp(velocity.x, targetX, blend);
+    velocity.z = THREE.MathUtils.lerp(velocity.z, targetZ, blend);
+
+    if (jumpQueued && onGround) {
+      velocity.y = PLAYER.jumpSpeed;
+      onGround = false;
+    }
+    jumpQueued = false;
+    velocity.y -= PLAYER.gravity * delta;
   }
-  jumpQueued = false;
-  velocity.y -= PLAYER.gravity * delta;
 
   const steps = Math.max(1, Math.ceil(delta / (1 / 120)));
   const stepDelta = delta / steps;
@@ -596,8 +849,13 @@ function updateHud(now) {
   const sourceY = Math.round(-camera.position.z / sourceScale);
   const sourceZ = Math.round(camera.position.y / sourceScale);
   coordinateLabel.textContent = `${sourceX} / ${sourceY} / ${sourceZ}`;
-  speedLabel.textContent = `${Math.hypot(velocity.x, velocity.z).toFixed(1)} m/s`;
-  groundLabel.textContent = onGround ? 'GROUND' : 'AIR';
+  const speed = flyMode
+    ? Math.hypot(velocity.x, velocity.y, velocity.z)
+    : Math.hypot(velocity.x, velocity.z);
+  speedLabel.textContent = `${speed.toFixed(1)} m/s`;
+  groundLabel.textContent = flyMode ? 'FLY' : onGround ? 'GROUND' : 'AIR';
+  modeLabel.textContent = flyMode ? 'FLY MODE' : 'BSP LIVE';
+  modeLabel.parentElement.classList.toggle('fly', flyMode);
 
   fpsFrames += 1;
   if (now - fpsTime >= 500) {
@@ -658,11 +916,20 @@ document.addEventListener('mousemove', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'Space', 'ShiftLeft', 'ShiftRight'].includes(event.code)) {
+  if (
+    ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'Space', 'ControlLeft', 'ControlRight',
+      'ShiftLeft', 'ShiftRight'].includes(event.code)
+  ) {
     event.preventDefault();
   }
   keys.add(event.code);
-  if (event.code === 'Space' && !event.repeat) jumpQueued = true;
+  if (event.code === 'KeyF' && !event.repeat && ready) {
+    flyMode = !flyMode;
+    velocity.set(0, 0, 0);
+    jumpQueued = false;
+    onGround = false;
+  }
+  if (event.code === 'Space' && !event.repeat && !flyMode) jumpQueued = true;
   if (event.code === 'KeyR' && ready) resetPlayer();
 });
 
@@ -707,12 +974,6 @@ async function initialise() {
 
     setLoading(0.94, 'กำลังสร้างระบบชน...');
     await new Promise((resolve) => requestAnimationFrame(resolve));
-    if (propCollisionGeometry.getAttribute('position').count) {
-      propCollisionGeometry.boundsTree = new MeshBVH(propCollisionGeometry, {
-        maxLeafTris: 12,
-        indirect: true,
-      });
-    }
     spawn.fromArray(metadata.spawn.position);
     resetPlayer();
     ready = true;
@@ -723,7 +984,8 @@ async function initialise() {
       `${metadata.stats.visibleTriangles.toLocaleString()} MAP TRIANGLES · ` +
       `${propCount.toLocaleString()} PROPS · พร้อมเล่น`;
     console.info(
-      `Loaded ${materialLibrary.stats.textures} TF2 textures and ${propDrawGroups} instanced prop draw groups`,
+      `Loaded ${materialLibrary.stats.textures} TF2 textures, ${propDrawGroups} draw groups, ` +
+      `and ${propCollisionRecordCount} exact prop collision instances`,
     );
     setTimeout(() => {
       loadingScreen.classList.add('hidden');
