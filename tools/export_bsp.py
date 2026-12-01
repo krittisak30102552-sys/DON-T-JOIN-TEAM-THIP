@@ -301,19 +301,87 @@ def static_prop_data(source: Path, bsp):
                     source_prop_matrix(origin, pitch, yaw, roll),
                     origin,
                     int(prop.solid_mode) != 0,
+                    None,
                 )
             )
         return [name.replace("\\", "/").lower() for name in sprp.model_names], instances
     return [], []
 
 
+def source_angle_direction(raw: str):
+    try:
+        pitch, yaw, _roll = (math.radians(float(value)) for value in raw.split())
+    except (TypeError, ValueError):
+        return (0.0, 0.0, 1.0)
+    cosine = math.cos(pitch)
+    return (cosine * math.cos(yaw), cosine * math.sin(yaw), -math.sin(pitch))
+
+
+def door_motion(bsp, entity):
+    model = entity.get("model", "")
+    if not model.startswith("*"):
+        return None
+    try:
+        bounds = bsp.MODELS[int(model[1:])].bounds
+        size = (
+            float(bounds.maxs.x - bounds.mins.x),
+            float(bounds.maxs.y - bounds.mins.y),
+            float(bounds.maxs.z - bounds.mins.z),
+        )
+        direction = source_angle_direction(entity.get("movedir", "0 0 0"))
+        lip = float(entity.get("lip", "0"))
+        distance = max(1.0, sum(abs(direction[i]) * size[i] for i in range(3)) - lip)
+        source_offset = tuple(direction[i] * distance for i in range(3))
+        offset = (
+            source_offset[0] * SOURCE_UNIT_METRES,
+            source_offset[2] * SOURCE_UNIT_METRES,
+            -source_offset[1] * SOURCE_UNIT_METRES,
+        )
+        speed = max(1.0, float(entity.get("speed", "100"))) * SOURCE_UNIT_METRES
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+    return {"offset": offset, "speed": speed}
+
+
+def door_links(bsp):
+    by_name = {}
+    by_prop = {}
+    for entity in bsp.ENTITIES.search(classname="func_door"):
+        name = entity.get("targetname", "")
+        motion = door_motion(bsp, entity)
+        if not name or not motion:
+            continue
+        by_name[name] = motion
+        values = entity.get("OnOpen", [])
+        if isinstance(values, str):
+            values = [values]
+        for value in values:
+            target = value.split(",", 1)[0]
+            if target:
+                by_prop[target] = motion
+    return by_name, by_prop
+
+
 def grouped_instances(instances):
     grouped = defaultdict(lambda: {"matrices": [], "collision_matrices": []})
-    for model, skin, matrix, _origin, solid in instances:
-        grouped[(model, skin)]["matrices"].extend(matrix)
+    doors = []
+    for model, skin, matrix, _origin, solid, door in instances:
+        values = grouped[(model, skin)]
+        instance_index = len(values["matrices"]) // 16
+        values["matrices"].extend(matrix)
         if solid:
-            grouped[(model, skin)]["collision_matrices"].extend(matrix)
-    return [
+            values["collision_matrices"].extend(matrix)
+        if door:
+            doors.append(
+                {
+                    "model": model,
+                    "skin": skin,
+                    "instance": instance_index,
+                    "offset": [round(value, 6) for value in door["offset"]],
+                    "speed": round(door["speed"], 6),
+                }
+            )
+    groups = [
         {
             "model": model,
             "skin": skin,
@@ -322,10 +390,23 @@ def grouped_instances(instances):
         }
         for (model, skin), values in sorted(grouped.items())
     ]
+    return groups, doors
 
 
 def prop_groups(source: Path, bsp, skybox):
     _models, instances = static_prop_data(source, bsp)
+    doors_by_name, doors_by_prop = door_links(bsp)
+
+    # A few respawn-room panels were compiled as static props despite using the same
+    # sliding-door model. Keep the standalone explorer traversable by treating those
+    # panels as ordinary upward-opening TF2 doors too.
+    fallback_door = {"offset": (0.0, 3.0, 0.0), "speed": 300 * SOURCE_UNIT_METRES}
+    instances = [
+        (*instance[:5], fallback_door)
+        if instance[5] is None and "/door_slide" in instance[0] and instance[0].endswith("_door.mdl")
+        else instance
+        for instance in instances
+    ]
 
     # Dynamic/physics props are still displayed in their compiled start position.
     for entity in bsp.ENTITIES:
@@ -341,7 +422,12 @@ def prop_groups(source: Path, bsp, skybox):
             solid = int(entity.get("solid", "0")) != 0
         except (TypeError, ValueError):
             continue
-        instances.append((model, skin, source_prop_matrix(origin, *angles), origin, solid))
+        parent = entity.get("parentname", "").split(",", 1)[0]
+        target = entity.get("targetname", "")
+        door = doors_by_name.get(parent) or doors_by_prop.get(target)
+        if door is None and "/door_slide" in model and model.endswith("_door.mdl"):
+            door = fallback_door
+        instances.append((model, skin, source_prop_matrix(origin, *angles), origin, solid, door))
 
     main_instances = []
     sky_instances = []
@@ -352,10 +438,13 @@ def prop_groups(source: Path, bsp, skybox):
         else:
             main_instances.append(instance)
 
+    main_groups, main_doors = grouped_instances(main_instances)
+    sky_groups, _sky_doors = grouped_instances(sky_instances)
     return (
-        grouped_instances(main_instances),
+        main_groups,
         len(main_instances),
-        grouped_instances(sky_instances),
+        main_doors,
+        sky_groups,
         len(sky_instances),
     )
 
@@ -467,7 +556,7 @@ def export_map(source: Path, output_dir: Path):
         "min": [min(bounds_points[0][i], bounds_points[1][i]) for i in range(3)],
         "max": [max(bounds_points[0][i], bounds_points[1][i]) for i in range(3)],
     }
-    props, prop_count, sky_props, sky_prop_count = prop_groups(source, bsp, skybox)
+    props, prop_count, doors, sky_props, sky_prop_count = prop_groups(source, bsp, skybox)
     skybox_metadata = None
     if skybox:
         skybox_metadata = {
@@ -481,7 +570,7 @@ def export_map(source: Path, output_dir: Path):
 
     metadata = {
         "format": "bsp-web-triangles",
-        "version": 3,
+        "version": 4,
         "name": map_name,
         "source": source.name,
         "bspVersion": bsp.version,
@@ -502,7 +591,7 @@ def export_map(source: Path, output_dir: Path):
             },
         },
         "groups": groups,
-        "props": {"groups": props, "instanceCount": prop_count},
+        "props": {"groups": props, "instanceCount": prop_count, "doors": doors},
         "skybox": skybox_metadata,
         "spawn": {"position": list(spawn), "yaw": math.radians(angles[1] - 90.0)},
         "bounds": bounds,
@@ -517,6 +606,7 @@ def export_map(source: Path, output_dir: Path):
     print(f"Exported {metadata['stats']['visibleTriangles']:,} visible triangles")
     collision_triangles = metadata["stats"]["triangles"] - metadata["stats"]["visibleTriangles"]
     print(f"Added {collision_triangles:,} collision-only triangles")
+    print(f"Linked {len(doors):,} moving door props to Source func_door entities")
     if skybox:
         print(
             f"Separated {len(skybox_faces):,} skybox faces and "
