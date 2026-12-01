@@ -7,13 +7,17 @@
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "export:map": ".venv/bin/python tools/export_bsp.py cp_gorge_reborn_rc3c.bsp --output public/maps"
+    "export:map": ".venv/bin/python tools/export_bsp.py cp_gorge_reborn_rc3c.bsp --output public/maps",
+    "build:assets": "node tools/build_tf2_web_assets.mjs"
   },
   "dependencies": {
     "three": "0.187.0",
     "three-mesh-bvh": "0.10.0"
   },
   "devDependencies": {
+    "@gmvjs/core": "^0.1.6",
+    "@gmvjs/source1": "^0.1.2",
+    "sharp": "^0.35.6",
     "vite": "8.4.0"
   }
 }
