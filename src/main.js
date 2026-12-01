@@ -5,7 +5,7 @@ import './style.css';
 
 const MAP_URL = `${import.meta.env.BASE_URL}maps/cp_gorge_reborn_rc3c`;
 const TF2_URL = `${import.meta.env.BASE_URL}tf2`;
-const DATA_VERSION = '2026-12-01-automatic-doors';
+const DATA_VERSION = '2026-12-01-bsp-ambient-lighting';
 const PLAYER = {
   radius: 0.34,
   height: 1.72,
@@ -53,9 +53,11 @@ renderer.autoClear = false;
 
 const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.035, 650);
 camera.rotation.order = 'YXZ';
-scene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 1.75));
-skyScene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 1.75));
-const sun = new THREE.DirectionalLight(0xffe5bd, 1.35);
+// BSP lightmaps and per-prop ambient cubes provide the scene lighting. These soft
+// global lights are retained only for the water shader, not for ordinary props.
+scene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9));
+skyScene.add(new THREE.HemisphereLight(0xd8e8e9, 0x5a4639, 0.9));
+const sun = new THREE.DirectionalLight(0xffe5bd, 0.65);
 sun.position.set(-70, 110, 35);
 scene.add(sun);
 const skySun = sun.clone();
@@ -260,6 +262,47 @@ async function loadSourceTexture(filename) {
   return textureCache.get(filename);
 }
 
+function applySourceAmbientCube(material, selfIlluminated) {
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+attribute vec3 sourceAmbientPX;
+attribute vec3 sourceAmbientNX;
+attribute vec3 sourceAmbientPY;
+attribute vec3 sourceAmbientNY;
+attribute vec3 sourceAmbientPZ;
+attribute vec3 sourceAmbientNZ;
+varying vec3 vSourceAmbient;`,
+      )
+      .replace(
+        '#include <defaultnormal_vertex>',
+        `#include <defaultnormal_vertex>
+vec3 sourceAmbientNormal = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * objectNormal);
+vec3 sourceAmbientWeights = sourceAmbientNormal * sourceAmbientNormal;
+vSourceAmbient =
+  sourceAmbientWeights.x * (sourceAmbientNormal.x >= 0.0 ? sourceAmbientPX : sourceAmbientNX) +
+  sourceAmbientWeights.y * (sourceAmbientNormal.y >= 0.0 ? sourceAmbientPY : sourceAmbientNY) +
+  sourceAmbientWeights.z * (sourceAmbientNormal.z >= 0.0 ? sourceAmbientPZ : sourceAmbientNZ);`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <common>',
+      `#include <common>
+varying vec3 vSourceAmbient;`,
+    );
+    const selfIllumination = selfIlluminated
+      ? ' + diffuseColor.rgb * sampledDiffuseColor.a * 0.28'
+      : '';
+    shader.fragmentShader = shader.fragmentShader.replace(
+      'vec3 outgoingLight = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse + totalEmissiveRadiance;',
+      `vec3 outgoingLight = diffuseColor.rgb * vSourceAmbient${selfIllumination};`,
+    );
+  };
+  material.customProgramCacheKey = () => `source-ambient-cube-v1:${selfIlluminated ? 1 : 0}`;
+}
+
 async function sourceMaterial(materialKey, category = 'default', lit = false, fog = true, variant = '') {
   const cacheKey = `${lit ? 'prop' : 'world'}:${fog ? 'fog' : 'clear'}:${variant}:${materialKey}`;
   if (materialCache.has(cacheKey)) return materialCache.get(cacheKey);
@@ -299,18 +342,15 @@ async function sourceMaterial(materialKey, category = 'default', lit = false, fo
       });
     } else if (lit && source.unlit) {
       const color = source.color
-        ? new THREE.Color().setRGB(...source.color)
+        ? new THREE.Color().setRGB(...source.color, THREE.SRGBColorSpace)
         : new THREE.Color(0xffffff);
       material = new THREE.MeshBasicMaterial({ ...common, color });
     } else if (lit) {
       const color = source.color
-        ? new THREE.Color().setRGB(...source.color)
-        : new THREE.Color(source.emissive ? 0xffffff : 0xd8d8d8);
-      material = new THREE.MeshLambertMaterial({
-        ...common,
-        color,
-        emissive: source.emissive ? 0x777166 : 0x000000,
-      });
+        ? new THREE.Color().setRGB(...source.color, THREE.SRGBColorSpace)
+        : new THREE.Color(0xffffff);
+      material = new THREE.MeshLambertMaterial({ ...common, color });
+      applySourceAmbientCube(material, Boolean(source.emissive));
     } else {
       material = new THREE.MeshBasicMaterial({ ...common, vertexColors: true });
     }
@@ -544,6 +584,32 @@ function propGroupKey(model, skin) {
   return `${model}\u0000${skin}`;
 }
 
+const sourceAmbientSides = ['PX', 'NX', 'PY', 'NY', 'PZ', 'NZ'];
+
+function addSourceAmbientAttributes(geometry, encoded, instanceCount) {
+  const valid = Array.isArray(encoded) && encoded.length === instanceCount * 18;
+  for (let side = 0; side < sourceAmbientSides.length; side += 1) {
+    const values = new Uint8Array(instanceCount * 3);
+    for (let instance = 0; instance < instanceCount; instance += 1) {
+      const target = instance * 3;
+      if (valid) {
+        const source = instance * 18 + side * 3;
+        values[target] = encoded[source];
+        values[target + 1] = encoded[source + 1];
+        values[target + 2] = encoded[source + 2];
+      } else {
+        values[target] = 193;
+        values[target + 1] = 193;
+        values[target + 2] = 198;
+      }
+    }
+    geometry.setAttribute(
+      `sourceAmbient${sourceAmbientSides[side]}`,
+      new THREE.InstancedBufferAttribute(values, 3, true),
+    );
+  }
+}
+
 function prepareDoorStates(mapData) {
   doorStates.length = 0;
   const statesByGroup = new Map();
@@ -674,6 +740,7 @@ async function buildProps(buffer, propsData, mapData) {
           1,
         ),
       );
+      addSourceAmbientAttributes(geometry, group.ambient, instanceCount);
       geometry.computeBoundingSphere();
 
       const materialKey = meshInfo.materials[String(group.skin)] || meshInfo.materials['0'];

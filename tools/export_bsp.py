@@ -76,6 +76,11 @@ def tool_policy(name: str) -> str:
     return "collision"
 
 
+def display_light(linear):
+    """Apply the same compact Source-like exposure curve to all baked lighting."""
+    return tuple(min(1.0, max(0.12, value * 3.0)) ** (1.0 / 2.2) for value in linear)
+
+
 def byte_colour(bsp, face, uv, reflectivity, category: str, lighting: bytes):
     if category == "light":
         return (255, 244, 210)
@@ -93,7 +98,7 @@ def byte_colour(bsp, face, uv, reflectivity, category: str, lighting: bytes):
             linear = [channel * (2.0**exponent) / 255.0 for channel in (red, green, blue)]
             # The RGBExp32 samples are linear. Exposure + gamma approximates Source's
             # display path without shipping a lightmap atlas to the browser.
-            light = tuple(min(1.0, max(0.12, value * 3.0)) ** (1.0 / 2.2) for value in linear)
+            light = display_light(linear)
         else:
             light = (0.72, 0.72, 0.76)
 
@@ -223,6 +228,98 @@ def leaf_index_at(bsp, origin):
     return -node_index - 1
 
 
+class LeafAmbientSampler:
+    """Interpolate VRAD's per-leaf ambient cubes for static and dynamic props."""
+
+    # Source cube faces are +X, -X, +Y, -Y, +Z, -Z. The web transform maps
+    # Source +Z to web +Y and Source -Y to web +Z.
+    SOURCE_TO_WEB_SIDES = (0, 1, 4, 5, 3, 2)
+    DEFAULT_CUBE = tuple([round(255 * value) for value in display_light((0.18, 0.18, 0.20))] * 6)
+
+    def __init__(self, bsp):
+        self.bsp = bsp
+        self.indices = getattr(bsp, "LEAF_AMBIENT_INDEX_HDR", None) or getattr(
+            bsp, "LEAF_AMBIENT_INDEX", None
+        )
+        lighting = getattr(bsp, "LEAF_AMBIENT_LIGHTING_HDR", None) or getattr(
+            bsp, "LEAF_AMBIENT_LIGHTING", None
+        )
+        self.lighting = bytes(lighting) if lighting is not None else b""
+        self.cache = {}
+
+    def samples_for_leaf(self, leaf_index):
+        original = leaf_index
+        seen = set()
+        while self.indices and 0 <= leaf_index < len(self.indices) and leaf_index not in seen:
+            seen.add(leaf_index)
+            ambient_index = self.indices[leaf_index]
+            count = int(ambient_index.num_samples)
+            if count > 0:
+                break
+            # VRAD stores a reference to the nearest illuminated leaf here when this
+            # leaf has no samples of its own.
+            leaf_index = int(ambient_index.first_sample)
+        else:
+            self.cache[original] = ()
+            return ()
+
+        if leaf_index in self.cache:
+            samples = self.cache[leaf_index]
+            self.cache[original] = samples
+            return samples
+
+        leaf = self.bsp.LEAVES[leaf_index]
+        first = int(ambient_index.first_sample)
+        samples = []
+        for sample_index in range(first, first + count):
+            offset = sample_index * 28
+            if offset + 28 > len(self.lighting):
+                break
+            cube = []
+            for side in range(6):
+                red, green, blue, exponent = struct.unpack_from("BBBb", self.lighting, offset + side * 4)
+                # Ambient cubes are stored from world-space vectors, unlike lightmap
+                # texels whose mantissas are normalised by 255.
+                cube.append(tuple(channel * (2.0**exponent) for channel in (red, green, blue)))
+            x, y, z = struct.unpack_from("3B", self.lighting, offset + 24)
+            fractions = (x / 255.0, y / 255.0, z / 255.0)
+            position = tuple(
+                float(getattr(leaf.mins, axis))
+                + (float(getattr(leaf.maxs, axis)) - float(getattr(leaf.mins, axis))) * fraction
+                for axis, fraction in zip("xyz", fractions)
+            )
+            samples.append((position, cube))
+        samples = tuple(samples)
+        self.cache[leaf_index] = samples
+        self.cache[original] = samples
+        return samples
+
+    def sample(self, origin):
+        if not self.indices or not self.lighting:
+            return self.DEFAULT_CUBE
+        samples = self.samples_for_leaf(leaf_index_at(self.bsp, origin))
+        if not samples:
+            return self.DEFAULT_CUBE
+
+        combined = [[0.0, 0.0, 0.0] for _side in range(6)]
+        total = 0.0
+        for position, cube in samples:
+            distance_squared = sum((position[index] - origin[index]) ** 2 for index in range(3))
+            weight = 1.0 / (distance_squared + 1.0)
+            total += weight
+            for side in range(6):
+                for channel in range(3):
+                    combined[side][channel] += cube[side][channel] * weight
+        if total <= 0:
+            return self.DEFAULT_CUBE
+
+        encoded = []
+        for source_side in self.SOURCE_TO_WEB_SIDES:
+            colour = display_light(tuple(value / total for value in combined[source_side]))
+            encoded.extend(round(255 * value) for value in colour)
+        return tuple(encoded)
+
+
 def skybox_data(bsp):
     cameras = bsp.ENTITIES.search(classname="sky_camera")
     if not cameras:
@@ -294,6 +391,13 @@ def static_prop_data(source: Path, bsp):
             yaw = float(prop.angles.z)
             roll = float(prop.angles.x)
             origin = (float(prop.origin.x), float(prop.origin.y), float(prop.origin.z))
+            lighting_origin = origin
+            if int(prop.flags) & 0x2:
+                lighting_origin = (
+                    float(prop.lighting_origin.x),
+                    float(prop.lighting_origin.y),
+                    float(prop.lighting_origin.z),
+                )
             instances.append(
                 (
                     sprp.model_names[prop.name_index].replace("\\", "/").lower(),
@@ -302,6 +406,7 @@ def static_prop_data(source: Path, bsp):
                     origin,
                     int(prop.solid_mode) != 0,
                     None,
+                    lighting_origin,
                 )
             )
         return [name.replace("\\", "/").lower() for name in sprp.model_names], instances
@@ -363,12 +468,13 @@ def door_links(bsp):
 
 
 def grouped_instances(instances):
-    grouped = defaultdict(lambda: {"matrices": [], "collision_matrices": []})
+    grouped = defaultdict(lambda: {"matrices": [], "collision_matrices": [], "ambient": []})
     doors = []
-    for model, skin, matrix, _origin, solid, door in instances:
+    for model, skin, matrix, _origin, solid, door, _lighting_origin, ambient in instances:
         values = grouped[(model, skin)]
         instance_index = len(values["matrices"]) // 16
         values["matrices"].extend(matrix)
+        values["ambient"].extend(ambient)
         if solid:
             values["collision_matrices"].extend(matrix)
         if door:
@@ -387,6 +493,7 @@ def grouped_instances(instances):
             "skin": skin,
             "matrices": values["matrices"],
             "collisionMatrices": values["collision_matrices"],
+            "ambient": values["ambient"],
         }
         for (model, skin), values in sorted(grouped.items())
     ]
@@ -396,17 +503,24 @@ def grouped_instances(instances):
 def prop_groups(source: Path, bsp, skybox):
     _models, instances = static_prop_data(source, bsp)
     doors_by_name, doors_by_prop = door_links(bsp)
+    ambient_sampler = LeafAmbientSampler(bsp)
 
     # A few respawn-room panels were compiled as static props despite using the same
     # sliding-door model. Keep the standalone explorer traversable by treating those
     # panels as ordinary upward-opening TF2 doors too.
     fallback_door = {"offset": (0.0, 3.0, 0.0), "speed": 300 * SOURCE_UNIT_METRES}
     instances = [
-        (*instance[:5], fallback_door)
+        (*instance[:5], fallback_door, instance[6])
         if instance[5] is None and "/door_slide" in instance[0] and instance[0].endswith("_door.mdl")
         else instance
         for instance in instances
     ]
+
+    lighting_origins = {
+        entity.get("targetname", ""): entity_offset(entity)
+        for entity in bsp.ENTITIES.search(classname="info_lighting")
+        if entity.get("targetname")
+    }
 
     # Dynamic/physics props are still displayed in their compiled start position.
     for entity in bsp.ENTITIES:
@@ -427,7 +541,15 @@ def prop_groups(source: Path, bsp, skybox):
         door = doors_by_name.get(parent) or doors_by_prop.get(target)
         if door is None and "/door_slide" in model and model.endswith("_door.mdl"):
             door = fallback_door
-        instances.append((model, skin, source_prop_matrix(origin, *angles), origin, solid, door))
+        lighting_origin = lighting_origins.get(entity.get("lightingorigin", ""), origin)
+        instances.append(
+            (model, skin, source_prop_matrix(origin, *angles), origin, solid, door, lighting_origin)
+        )
+
+    # Bake the same VRAD ambient cube that Source samples for vertex-lit props. This
+    # removes the global-light mismatch that made nearby objects alternately black or
+    # overexposed while the world geometry used BSP lightmaps.
+    instances = [(*instance, ambient_sampler.sample(instance[6])) for instance in instances]
 
     main_instances = []
     sky_instances = []
@@ -570,7 +692,7 @@ def export_map(source: Path, output_dir: Path):
 
     metadata = {
         "format": "bsp-web-triangles",
-        "version": 4,
+        "version": 5,
         "name": map_name,
         "source": source.name,
         "bspVersion": bsp.version,
